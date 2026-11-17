@@ -28,8 +28,9 @@ export async function startFakeApi() {
         keys: new Map(),
         accounts: new Map(),
         tokens: new Map(),
-        calls: [],               // every request: { method, path, bearer, body }
+        calls: [],               // every request: { method, path, search, bearer, body, mcpVersion }
         modes: { failResolve: false },
+        routes: new Map(),       // extra routes a test adds: "GET /api/x" → ({ url, body, account }) => [status, json]
     };
     const api = {
         state,
@@ -43,6 +44,8 @@ export async function startFakeApi() {
         },
         isLive(key) { return state.keys.has(key); },
         callsTo(path) { return state.calls.filter((c) => c.path === path); },
+        /** Answer an extra route (after the key check): handler returns [status, jsonBody]. */
+        route(key, handler) { state.routes.set(key, handler); },
         reset() { state.calls.length = 0; state.modes.failResolve = false; },
     };
 
@@ -52,7 +55,7 @@ export async function startFakeApi() {
         let body = {};
         try { body = raw ? JSON.parse(raw) : {}; } catch { body = {}; }
         const bearer = (req.headers.authorization || "").replace(/^Bearer\s+/i, "") || null;
-        state.calls.push({ method: req.method, path: u.pathname, bearer, body });
+        state.calls.push({ method: req.method, path: u.pathname, search: u.search, bearer, body, mcpVersion: req.headers["x-mcp-version"] ?? null });
         const account = bearer ? state.accounts.get(state.keys.get(bearer)) : null;
 
         if (u.pathname === "/api/receipts" && req.method === "POST") {
@@ -60,6 +63,12 @@ export async function startFakeApi() {
             return json(res, 200, { receipt: { receipt_id: id, merchant_order_id: body.merchant_order_id ?? null, match: { total: "ok" }, diff: [] }, receipt_hash: "0x" + "cd".repeat(32), verify_url: `http://127.0.0.1/receipt/${id}` });
         }
         if (!account) return json(res, 401, { error: "AUTH_REQUIRED", message: "Unknown or revoked key." });
+
+        const extra = state.routes.get(`${req.method} ${u.pathname}`);
+        if (extra) {
+            const [status, out] = await extra({ url: u, body, account });
+            return json(res, status, out);
+        }
 
         switch (`${req.method} ${u.pathname}`) {
             case "POST /api/keys/rotate": {

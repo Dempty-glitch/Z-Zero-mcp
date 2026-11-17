@@ -84,6 +84,8 @@ export async function boot(o = {}) {
 
     return {
         api, sites, home, call, key, restart,
+        /** The tools as an MCP client sees them (name, description, inputSchema, annotations). */
+        listTools: async () => (await client.listTools()).tools,
         bridge: () => require(path.join(TARGET, "dist", "playwright_bridge.js")),
         lib: (name) => require(path.join(TARGET, "dist", "lib", `${name}.js`)),
         taxonomy: () => require(path.join(TARGET, "dist", "failure_taxonomy.js")),

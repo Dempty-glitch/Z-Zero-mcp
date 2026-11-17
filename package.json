@@ -14,6 +14,7 @@
         "test:ucp-offline": "npm run build && node --experimental-strip-types --test tests/ucp_bridge_offline.test.mts",
         "test:domain-lock": "npm run build && node --experimental-strip-types --test tests/domain_lock.test.mts",
         "test:audit-wave-m": "npm run build && bash tests/audit-wave-m/run.sh",
+        "test:agent-deal": "npm run build && bash tests/agent-deal/run.sh",
         "test:ucp-dryrun:live": "npm run build && node --experimental-strip-types tests/ucp_dryrun_meanblvd.mts",
         "test:ucp-smoke:live": "npm run build && node --experimental-strip-types tests/ucp_smoke_colourpop.mts",
         "prepublishOnly": "npm run build"

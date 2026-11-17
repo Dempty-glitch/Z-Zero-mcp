@@ -156,6 +156,15 @@ export async function listCardsRemote(): Promise<any> {
     return await apiRequest('/api/tokens/cards', 'GET');
 }
 
+// Deal search (Agent Deal channel). Read-only: no card, no code, no money. `path` is built
+// by lib/deal-search.ts (buildDealSearchPath) — always /api/deals/search?… on the Z-ZERO API.
+export async function searchDealsRemote(path: string): Promise<any> {
+    if (!path.startsWith('/api/deals/search?')) {
+        return { error: "BAD_REQUEST", message: "Not a deal search path." };
+    }
+    return await apiRequest(path, 'GET');
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Balance: On-chain USDC (stablecoin) on Base via Dashboard API
 // ──────────────────────────────────────────────────────────────────────────────

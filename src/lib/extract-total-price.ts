@@ -155,6 +155,114 @@ export async function extractTotalPrice(page: Page): Promise<DetectedPrice | nul
     return null;
 }
 
+/** Every price in a string, in order (same rules as parsePriceText, which returns only the first). */
+export function parsePricesText(text: string): DetectedPrice[] {
+    const out: DetectedPrice[] = [];
+    let rest = text.normalize("NFKC");
+    for (let guard = 0; guard < 20; guard++) {
+        const p = parsePriceText(rest);
+        if (!p) break;
+        out.push(p);
+        const at = rest.indexOf(p.source);
+        if (at < 0) break;
+        rest = rest.slice(at + p.source.length);
+    }
+    return out;
+}
+
+/**
+ * The checkout TOTAL, read strictly — for deal orders, where the number decides whether the
+ * card is typed (extractTotalPrice above is a cross-check for auto_pay_checkout and is left
+ * as it is). Returns null whenever the total is not unmistakable; the caller then stops.
+ *
+ * What "unmistakable" means here (review of package 3 — the loose reader took "Subtotal" for
+ * "Total", and the struck-through old price for the new one):
+ *   - a row counts only if its own visible text STARTS with the word total ("Total", "Order
+ *     total", "Total due" …). "Subtotal", "Total savings", "Total tax", "Total items" do not;
+ *   - struck-through text (<del>, <s>, line-through) is not read: "$7.00 $6.40" with the
+ *     first crossed out is 6.40;
+ *   - the row must hold exactly ONE price, and all such rows must agree on the amount;
+ *   - no guessing from the other prices on the page (no "median of visible prices").
+ * `selector` (hint total_selector, plain CSS) names the element that holds the total and wins
+ * over the search when given — for a checkout whose total row cannot be found by its words.
+ */
+export async function extractCheckoutTotalStrict(page: Page, selector?: string): Promise<DetectedPrice | null> {
+    const found: { kind: "hint" | "known" | "row"; text: string }[] = await page.evaluate((sel: string | null) => {
+        const visible = (el: Element): boolean => {
+            const r = el.getBoundingClientRect();
+            if (r.width < 1 || r.height < 1) return false;
+            let opacity = 1;
+            for (let n: Element | null = el; n; n = n.parentElement) {
+                const s = getComputedStyle(n);
+                if (s.display === "none" || s.visibility === "hidden") return false;
+                opacity *= parseFloat(s.opacity || "1");
+            }
+            if (opacity < 0.1) return false;
+            return parseFloat(getComputedStyle(el).fontSize || "16") >= 6;
+        };
+        const struck = (el: Element, root: Element): boolean => {
+            for (let n: Element | null = el; n; n = n.parentElement) {
+                const tag = n.tagName;
+                if (tag === "DEL" || tag === "S" || tag === "STRIKE") return true;
+                if ((getComputedStyle(n).textDecorationLine || "").includes("line-through")) return true;
+                if (n === root) break;
+            }
+            return false;
+        };
+        /** Visible, not struck-through text of an element, in document order. */
+        const liveText = (root: Element): string => {
+            const parts: string[] = [];
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                const parent = node.parentElement;
+                const value = (node.nodeValue || "").trim();
+                if (!parent || !value) continue;
+                if (!visible(parent) || struck(parent, root)) continue;
+                parts.push(value);
+            }
+            return parts.join(" ").replace(/\s+/g, " ").trim();
+        };
+        const out: { kind: "hint" | "known" | "row"; text: string }[] = [];
+        if (sel) {
+            let els: Element[] = [];
+            try { els = Array.from(document.querySelectorAll(sel)); } catch { /* not a selector this page can run */ }
+            for (const el of els) if (visible(el)) out.push({ kind: "hint", text: liveText(el) });
+        }
+        // Selectors that name the TOTAL and nothing else. (The fuzzy "*total*" ones are not here:
+        // they also match subtotal classes.)
+        const known = [
+            "[data-checkout-payment-amount]", ".payment-due__price", '[data-testid="total-amount"]',
+            ".OrderAmountRow--total .OrderAmountRow-amount", ".order-total .amount",
+            '[class*="grand-total" i]', '[id*="grand-total" i]',
+        ];
+        for (const k of known) for (const el of Array.from(document.querySelectorAll(k))) if (visible(el)) out.push({ kind: "known", text: liveText(el) });
+        // Rows whose own text starts with "total": the row, not a box that also holds other rows.
+        const START = /^(?:(?:order|grand|estimated|payment|final)\s+)?total\b(?!\s*(?:savings?|saved|discounts?|tax(?:es)?|items?|quantity|qty|weight|shipping|points|refund))|^(?:amount due|total due|you pay|to pay)\b/i;
+        for (const el of Array.from(document.querySelectorAll("body *"))) {
+            if (el.children.length > 6 || !visible(el)) continue;
+            const t = liveText(el);
+            if (t.length > 0 && t.length < 120 && START.test(t)) out.push({ kind: "row", text: t });
+        }
+        return out.slice(0, 400);
+    }, selector ?? null).catch(() => []);
+
+    for (const kind of ["hint", "known", "row"] as const) {
+        const prices = found.filter((f) => f.kind === kind).map((f) => parsePricesText(f.text));
+        // Only texts that hold exactly one price say something unmistakable.
+        const single = prices.filter((p) => p.length === 1).map((p) => p[0]);
+        if (single.length === 0) continue;
+        if (single.some((p) => p.currency === "NON_USD")) return single.find((p) => p.currency === "NON_USD") as DetectedPrice;
+        const amounts = new Set(single.map((p) => p.amount));
+        if (amounts.size !== 1) {
+            console.error(`[PRICE] strict: ${amounts.size} different totals on the page (${kind}); refusing to pick one.`);
+            return null;
+        }
+        return single[0];
+    }
+    console.error("[PRICE] strict: no unmistakable total on this page.");
+    return null;
+}
+
 /**
  * Does the page as a whole show a currency other than US dollars? A "$" alone
  * is also how CAD/AUD/… stores print prices, so a "$" total on a page that

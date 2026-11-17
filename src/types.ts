@@ -106,7 +106,8 @@ export interface CheckoutHints {
     name_selector?: string;        // CSS for cardholder name (always main page, outside iframe)
     submit_selector?: string;      // CSS for submit/pay button
     discount_selector?: string;    // CSS for the discount / promo code input (deal orders; main page of the store only)
-    discount_apply_selector?: string; // CSS for the button that applies the code (default: Enter in the field)
+    discount_apply_selector?: string; // CSS for the button that applies the code (default: an Apply/Redeem button next to the field, else Enter)
+    total_selector?: string;       // CSS for the element holding the checkout TOTAL (deal orders; when the total row cannot be found by its words)
     payment_type?: string;         // informational only (hints DB); the MCP pays by card only
     notes?: string;                // Human-readable notes (logged, not used by PW)
 }

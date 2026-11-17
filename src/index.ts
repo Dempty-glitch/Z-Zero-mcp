@@ -825,7 +825,9 @@ server.registerTool(
                     discount_selector: z.string().optional()
                         .describe("Deal orders only: CSS of the discount / promo code input, if the default search does not find it. It is only used when the field is a visible discount-code input on the store's own page."),
                     discount_apply_selector: z.string().optional()
-                        .describe("Deal orders only: CSS of the button that applies the code (default: Enter in the field)."),
+                        .describe("Deal orders only: CSS of the button that applies the code (default: an Apply / Redeem button next to the field, else Enter in the field)."),
+                    total_selector: z.string().optional()
+                        .describe("Deal orders only: CSS of the element that holds the checkout TOTAL (not the subtotal). Use it when execute_payment answers that the total could not be read: Z-ZERO only accepts a total it can read unmistakably."),
                 })
                 .optional()
                 .describe("Optional hints from get_merchant_hints — plain CSS selectors and pre-steps to guide Playwright. Use when default selectors fail or for complex multi-step checkouts. Selectors with '>>' chains or engine prefixes (xpath=, internal:…) are ignored; a card value only goes into a visible card field of the locked store or of a known card-provider frame."),
@@ -1113,7 +1115,7 @@ server.registerTool(
                                 note: isDeclined
                                     ? "Token NOT burned. Funds will be refunded automatically via the decline webhook within minutes."
                                     : result.status === 'deal_not_applied'
-                                        ? "Token NOT burned and the card was never typed: the deal discount could not be confirmed on the page. Fix what the message names (open the discount field with pre_steps / discount_selector, or make the cart match the deal order) and call execute_payment again — or call cancel_payment_token to release the funds. Never pay a deal order by another route: the card only covers the discounted total."
+                                        ? "Token NOT burned and the card was never typed: the deal discount could not be confirmed on the page. Fix what the message names (open the discount field with pre_steps / discount_selector, name the element that holds the total with total_selector if it could not be read, or make the cart match the deal order) and call execute_payment again — or call cancel_payment_token to release the funds. Never pay a deal order by another route: the card only covers the discounted total."
                                         : "Token NOT burned — no confirmed charge. If you are unsure whether the order went through, do NOT retry blindly (double-charge risk); verify the merchant, or call cancel_payment_token to release the funds.",
                             },
                             null,

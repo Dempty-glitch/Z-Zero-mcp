@@ -6,7 +6,7 @@ import { withTimeout, TimeoutError } from "./lib/with-timeout.js";
 import { launchBrowser } from "./lib/browser.js";
 import { checkPaymentPage, isTrustedCardFrame, type LockCheck } from "./lib/domain-lock.js";
 import { scrubCardValues } from "./failure_taxonomy.js";
-import { extractTotalPrice } from "./lib/extract-total-price.js";
+import { extractCheckoutTotalStrict } from "./lib/extract-total-price.js";
 
 const CHECKOUT_HARD_TIMEOUT_MS = 60_000; // 60s absolute cap — prevents slow-loris attacks
 const PAGE_DETAIL_MAX = 300;
@@ -411,8 +411,11 @@ async function detectPaymentOutcome(
         const textSignal = SUCCESS_TEXT_RE.test(bodyText);
 
         if (urlSignal || textSignal) {
-            const m = bodyText.match(RECEIPT_RE);
-            return { kind: 'confirmed', receipt_id: m?.[1] };
+            // The first candidate that looks like an order NUMBER (it holds a digit). The pattern
+            // alone also matches plain words after "order" — "Order summary", "Order discount" —
+            // and the first of those used to be returned as the receipt id.
+            const receipt = Array.from(bodyText.matchAll(new RegExp(RECEIPT_RE.source, "gi"))).map((m) => m[1]).find((id) => /\d/.test(id));
+            return { kind: 'confirmed', receipt_id: receipt };
         }
 
         await page.waitForTimeout(CONFIRM_POLL_MS).catch(() => {});
@@ -469,8 +472,10 @@ async function clickIfStillLocked(gate: CardGate, btn: ElementHandle): Promise<L
 // The code is a secret: it is typed into ONE kind of place only — a visible text input on
 // the main page of the locked store that is, by its own attributes, a discount / promo /
 // coupon field. Never a frame, never a textarea or a search box, never a card field; a
-// hint selector is held to the same rule. Then the page total is read (visible text only,
-// lib/extract-total-price) until it is within the card amount, or the wait runs out.
+// hint selector is held to the same rule. Then the page total is read — strictly: the row that
+// says "Total", never "Subtotal", never struck-through text (lib/extract-total-price,
+// extractCheckoutTotalStrict) — until it has dropped by the discount and is within the card
+// amount, or the wait runs out. A total that cannot be read unmistakably stops the payment.
 // ============================================================
 const DISCOUNT_FIELD_SHAPE = /discount|coupon|promo|voucher|reduction|redeem|gift.?card/i;
 const DISCOUNT_SELECTORS = [
@@ -494,10 +499,12 @@ async function isDiscountField(gate: CardGate, page: Page, el: ElementHandle): P
     if (!frame || frame !== page.mainFrame()) return false;
     const info = await el.evaluate((e) => {
         const a = (n: string) => (e as HTMLElement).getAttribute(n) || "";
+        // The field's own <label> counts too: a floating-label theme has no placeholder or aria-label.
+        const labels = Array.from((e as HTMLInputElement).labels ?? []).map((l) => (l.textContent || "").trim()).join(" ");
         return {
             tag: (e as HTMLElement).tagName.toLowerCase(),
             type: ((e as HTMLInputElement).type || "text").toLowerCase(),
-            attrs: [a("autocomplete"), a("name"), a("id"), a("placeholder"), a("aria-label")].join(" "),
+            attrs: [a("autocomplete"), a("name"), a("id"), a("placeholder"), a("aria-label"), labels.slice(0, 200)].join(" "),
         };
     }).catch(() => null);
     if (!info || info.tag !== "input" || !["text", "search"].includes(info.type)) return false;
@@ -518,12 +525,29 @@ async function applyDealCode(page: Page, gate: CardGate, deal: DealPayment, hint
     const within = (n: number) => n <= max + 0.005;
     const usd = (n: number) => "$" + n.toFixed(2);
 
+    // The total is read STRICTLY (lib/extract-total-price, extractCheckoutTotalStrict): the row
+    // that says "Total" — never "Subtotal", never a struck-through old price, never a guess from
+    // the other prices on the page. Unreadable means stop. A hint (total_selector) can name the
+    // element when a checkout's total row cannot be found by its words.
+    const totalSelector = isPlainCss(hints?.total_selector) ? (hints!.total_selector as string) : undefined;
+    // A hinted element is believed only while it AGREES with the row the page itself calls
+    // "Total", when there is one. A hint (from the shared hints, or from an agent that was
+    // talked into it) pointing at the Subtotal would otherwise pass the checks below on a
+    // number that is not what the card will be charged.
+    const readNow = async () => {
+        const byWords = await extractCheckoutTotalStrict(page).catch(() => null);
+        if (!totalSelector) return byWords;
+        const byHint = await extractCheckoutTotalStrict(page, totalSelector).catch(() => null);
+        if (!byHint || !byWords) return byHint;
+        return byHint.currency === byWords.currency && Math.abs(byHint.amount - byWords.amount) < 0.005 ? byHint : null;
+    };
+
     /** The visible USD total, polled for up to `ms`. null = unreadable; "non_usd" = another currency. */
     const readTotal = async (ms: number): Promise<number | null | "non_usd"> => {
         const until = Date.now() + ms;
         let sawNonUsd = false;
         for (;;) {
-            const price = await extractTotalPrice(page).catch(() => null);
+            const price = await readNow();
             if (price && price.currency === "USD") return price.amount;
             if (price) sawNonUsd = true;
             if (Date.now() >= until) return sawNonUsd ? "non_usd" : null;
@@ -546,6 +570,16 @@ async function applyDealCode(page: Page, gate: CardGate, deal: DealPayment, hint
                 "The card was NOT typed, the discount code was not used, and nothing was charged. The cart, shipping or price differs from the order: cancel the token and request a new one with the total the page shows now.",
         };
     }
+    // …and not much less either. The order was priced from the total the agent read on this
+    // page a moment ago; a "total" well under it is not the same number (a subtotal, another
+    // cart) and nothing measured from it would mean anything.
+    if (before < deal.listTotal * 0.95 - 0.005) {
+        return {
+            ok: false,
+            reason: `The checkout total reads ${usd(before)}, well below the ${usd(deal.listTotal)} this deal order was priced for. ` +
+                "The card was NOT typed, the discount code was not used, and nothing was charged. Check the cart and the total; if the page really shows a different total now, cancel the token and request a new one with it.",
+        };
+    }
     if (deal.code === null) {
         // A deal with nothing to type: the total as it stands must fit the card.
         return within(before)
@@ -566,6 +600,17 @@ async function applyDealCode(page: Page, gate: CardGate, deal: DealPayment, hint
             if (field) break;
         }
         if (!field) {
+            // No attribute gives it away: look for a field by its <label> ("Discount code", "Promo code" …).
+            let labels: ElementHandle[] = [];
+            try { labels = (await page.$$("label")) as ElementHandle[]; } catch { /* no labels */ }
+            for (const label of labels.slice(0, 200)) {
+                const says = await label.evaluate((l) => (l.textContent || "").trim().slice(0, 120)).catch(() => "");
+                if (!DISCOUNT_FIELD_SHAPE.test(says)) continue;
+                const control = (await label.evaluateHandle((l) => (l as HTMLLabelElement).control).catch(() => null))?.asElement() ?? null;
+                if (control && await isDiscountField(gate, page, control as ElementHandle)) { field = control as ElementHandle; break; }
+            }
+        }
+        if (!field) {
             return {
                 ok: false,
                 reason: "No discount code field was found on the checkout page, so the deal discount could not be applied. " +
@@ -575,8 +620,28 @@ async function applyDealCode(page: Page, gate: CardGate, deal: DealPayment, hint
         }
         try {
             await field.fill(deal.code);
-            const applyBtn = isPlainCss(hints?.discount_apply_selector) ? await page.$(hints!.discount_apply_selector as string).catch(() => null) : null;
-            if (applyBtn && (await applyBtn.ownerFrame().catch(() => null)) === page.mainFrame() && await applyBtn.isVisible().catch(() => false)) {
+            // The button that applies the code: the hinted one; else an "Apply" / "Redeem" button
+            // sitting with the field (many checkouts keep it disabled until text is typed, hence
+            // the short wait); else Enter in the field. Only a button whose own words say
+            // apply / redeem is ever clicked here — never a Pay / Submit / Continue button.
+            let applyBtn: ElementHandle | null = isPlainCss(hints?.discount_apply_selector)
+                ? await page.$(hints!.discount_apply_selector as string).catch(() => null) : null;
+            if (!applyBtn) {
+                await page.waitForTimeout(150);
+                applyBtn = (await field.evaluateHandle((e) => {
+                    const says = (b: Element) => ((b as HTMLElement).innerText || (b as HTMLInputElement).value || b.getAttribute("aria-label") || "").trim();
+                    let scope: Element | null = (e as Element).closest("form") ?? (e as Element).parentElement;
+                    for (let depth = 0; scope && depth < 4; depth++) {
+                        const hit = Array.from(scope.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]'))
+                            .find((b) => /^(apply|redeem)\b/i.test(says(b)) && !(b as HTMLButtonElement).disabled);
+                        if (hit) return hit;
+                        if (scope.tagName === "FORM") break;
+                        scope = scope.parentElement;
+                    }
+                    return null;
+                }).catch(() => null))?.asElement() as ElementHandle | null ?? null;
+            }
+            if (applyBtn && (await applyBtn.ownerFrame().catch(() => null)) === page.mainFrame() && await applyBtn.isVisible().catch(() => false) && !gate.moved()) {
                 await applyBtn.click();
             } else {
                 await field.press("Enter");
@@ -597,7 +662,7 @@ async function applyDealCode(page: Page, gate: CardGate, deal: DealPayment, hint
     for (;;) {
         const gone = moved();
         if (gone) return gone;
-        const price = await extractTotalPrice(page).catch(() => null);
+        const price = await readNow();
         if (price) {
             nonUsd = price.currency !== "USD";
             last = nonUsd ? null : price.amount;

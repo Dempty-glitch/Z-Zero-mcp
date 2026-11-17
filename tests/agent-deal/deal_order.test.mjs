@@ -65,20 +65,38 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
     const mode = q("mode") || "ok";
     const tag = q("tag") || mode;
     const ship = mode === "dear" ? 9 : 5;
+    // The discount box. "labelonly": nothing but a <label> says what the field is, Enter does
+    // nothing and the Apply button is disabled until something is typed (a floating-label theme).
     const box = mode === "nofield" ? ""
         : mode === "decoy" ? `
             <textarea name="order_note" placeholder="Order note" oninput="zzRecord({ tag: '${tag}_note', value: this.value })"></textarea>
             <input name="q" type="search" placeholder="Search the store" oninput="zzRecord({ tag: '${tag}_search', value: this.value })" />
             <iframe src="https://evil.io/deal-frame" width="300" height="60"></iframe>`
+        : mode === "labelonly" ? `
+            <div><label for="c1">Discount code</label><input id="c1" type="text" />
+            <button id="apply" type="button" disabled>Apply</button></div>`
         : `<div ${mode === "hidden" ? 'style="display:none"' : ""}>
             <input id="code" name="reductions" placeholder="Discount code" type="text" />
             <button id="apply" type="button">Apply</button></div>`;
+    // The order summary, laid out the way a current checkout does it: rows in DOM order
+    // Subtotal → (discount) → Shipping → Total, no class that names the total, the old total
+    // struck through next to the new one, and a "TOTAL SAVINGS" line under it.
+    //   nototal    the summary has no "Total" row at all, only an unlabelled amount (#amt)
+    //   twototals  two rows start with "Total" and disagree
+    const totalRow = mode === "nototal"
+        ? `<p id="amt"><del id="old"></del> <span id="now">${usd(2 + ship)}</span></p>`
+        : `<div role="row"><span>Total</span> <span>USD</span> <strong><del id="old"></del> <span id="now">${usd(2 + ship)}</span></strong></div>
+           ${mode === "twototals" ? '<div role="row"><span>Total due today</span> <strong>$3.00</strong></div>' : ""}`;
     return html(res, `${RECORDER}
         <h1>Checkout</h1>
-        <p>Floating Cloth Candle, Set of 2 × 1 — <span>$2.00</span></p>
-        <p>Shipping — <span>${usd(ship)}</span></p>
-        <p id="disc"></p>
-        <h2>Total: <span class="payment-due__price" id="total">${usd(2 + ship)}</span></h2>
+        <p>Floating Cloth Candle, Set of 2 × 1</p>
+        <div role="table">
+          <div role="row"><span>Subtotal</span> <span id="sub">$2.00</span></div>
+          <div role="row" id="disc-row" hidden><span id="disc"></span></div>
+          <div role="row"><span>Shipping</span> <span id="ship">${usd(ship)}</span></div>
+          ${totalRow}
+          <div role="row" id="sav-row" hidden><span>TOTAL SAVINGS</span> <span id="sav"></span></div>
+        </div>
         ${box}
         <p id="msg"></p>
         <form id="f">
@@ -89,27 +107,42 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
         </form>
         <div id="ok"></div>
         <script>
+        const MODE = ${JSON.stringify(mode)};
         let total = ${2 + ship}, typed = "";
+        const money = (n) => "$" + n.toFixed(2);
+        const code = document.getElementById("code") || document.getElementById("c1");
         const apply = async () => {
-            typed = document.getElementById("code").value;
-            const r = await (await fetch("/deal-apply", { method: "POST", body: JSON.stringify({ code: typed, mode: "${mode}" }) })).json();
+            typed = code.value;
+            const r = await (await fetch("/deal-apply", { method: "POST", body: JSON.stringify({ code: typed, mode: MODE }) })).json();
             await zzRecord({ tag: "${tag}_code", typed, accepted: r.ok });
             if (!r.ok) { document.getElementById("msg").innerText = r.message; return; }
-            total = Math.round((total - r.off) * 100) / 100;
+            const before = total;
+            let shipping = ${ship};
+            // "shipjump": the discount takes the cart under the free-shipping line — the Subtotal goes
+            // DOWN (2.00 → 1.40) while shipping, and with it the Total, goes UP.
+            if (MODE === "shipjump") { shipping = 9; document.getElementById("ship").innerText = money(shipping); document.getElementById("sub").innerText = money(2 - r.off); }
+            total = Math.round((2 - r.off + shipping) * 100) / 100;
             // A real checkout shows the applied code back on the page.
-            document.getElementById("disc").innerText = "Discount " + typed + " applied: -$" + r.off.toFixed(2);
-            document.getElementById("total").innerText = "$" + total.toFixed(2);
+            document.getElementById("disc").innerText = "Order discount " + typed + " -" + money(r.off);
+            document.getElementById("disc-row").hidden = false;
+            if (r.off > 0) {
+                document.getElementById("old").innerText = money(before);
+                document.getElementById("sav").innerText = money(r.off);
+                document.getElementById("sav-row").hidden = false;
+            }
+            document.getElementById("now").innerText = money(total);
             ${mode === "moves" ? 'setTimeout(() => { location.href = "https://evil.io/form?tag=deal_moved"; }, 150);' : ""}
         };
-        const code = document.getElementById("code");
         if (code) {
-            code.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); apply(); } });
-            document.getElementById("apply").addEventListener("click", apply);
+            const btn = document.getElementById("apply");
+            if (MODE === "labelonly") code.addEventListener("input", () => { btn.disabled = code.value.length === 0; });
+            else code.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); apply(); } });
+            btn.addEventListener("click", apply);
         }
         document.getElementById("f").addEventListener("submit", (e) => {
             e.preventDefault();
             zzRecord({ tag: "${tag}", cardnumber: e.target.cardnumber.value, charged: total, typed }).then(() => {
-                document.getElementById("ok").innerText = "Thank you for your order! Order number: " + (${JSON.stringify(mode)} === "echo" ? typed : "ORD-7001");
+                document.getElementById("ok").innerText = "Thank you for your order! Order number: " + (MODE === "echo" ? typed : "ORD-7001");
             });
         });
         </script>`);
@@ -278,6 +311,79 @@ test("the shop refuses the code → stop; the page's words come back fenced as u
 test("the page asks for MORE than the order was priced for → stop before the code is even typed", async () => {
     const r = await stops("dear", /The checkout total is \$11\.00, above the \$7\.00 this deal order was priced for/, { codeTyped: false });
     assert.match(r.parsed.message, /the discount code was not used/);
+});
+
+// ─── reading the total (review of package 3) ─────────────────────────────────
+test("the TOTAL is read, not the Subtotal: the subtotal goes down but shipping pushes the total above the card → stop", async () => {
+    // After the code: Subtotal $1.40 (down), Shipping $9.00 (up), Total $10.40. A reader that
+    // takes the first "…total" row would see 1.40 ≤ 6.40 and type the card on a $10.40 order.
+    const r = await stops("shipjump", /the checkout total did not come down \(it shows \$10\.40/, { codeTyped: true });
+    assert.doesNotMatch(r.parsed.message, /\$1\.40/, "the number read is the Total (10.40), not the Subtotal (1.40)");
+});
+
+test("the struck-through old total and the 'TOTAL SAVINGS' line are not the total: 7.00 crossed out next to 6.40 reads as 6.40", async () => {
+    // This is the normal page after a code (mode ok): "Total USD <del>$7.00</del> $6.40" and "TOTAL SAVINGS $0.60".
+    z.api.reset(); z.sites.reset();
+    const r = await pay(dealToken(), "ok", { tag: "struck" });
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+    assert.equal(r.parsed.deal.total_charged, 6.4);
+});
+
+test("a total that cannot be read unmistakably stops the payment — no guessing from the other prices; a total_selector hint names it", async () => {
+    // No "Total" row at all (only Subtotal, Shipping and an unlabelled amount): unreadable, before the code is typed.
+    const a = await stops("nototal", /The checkout total could not be read/, { codeTyped: false });
+    assert.doesNotMatch(a.parsed.message, /\$2\.00|\$5\.00/);
+    // Two rows that start with "Total" and disagree: refuse to pick one.
+    await stops("twototals", /The checkout total could not be read/, { codeTyped: false });
+
+    // With the hint the same page pays.
+    z.api.reset(); z.sites.reset();
+    const r = await pay(dealToken(), "nototal", { tag: "hinted", hints: { total_selector: "#amt" } });
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+    assert.equal(z.sites.find((x) => x.tag === "hinted").charged, 6.4);
+    // A hint cannot point the reader at the Subtotal to get a deal through:
+    //  · where the page has a "Total" row, a hinted element that disagrees with it is not believed;
+    z.api.reset(); z.sites.reset();
+    const fooled = await pay(dealToken(), "shipjump", { tag: "fooled", hints: { total_selector: "#sub" } });
+    assert.equal(fooled.parsed.status, "deal_not_applied", fooled.text);
+    assert.match(fooled.parsed.message, /could not be read/);
+    assert.equal(z.sites.records.some((x) => x.tag === "fooled_code" || x.cardnumber), false, "neither the code nor the card was typed");
+    //  · where it has none, a hinted number far below what the order was priced for is not the total.
+    z.api.reset(); z.sites.reset();
+    const low = await pay(dealToken(), "nototal", { tag: "low", hints: { total_selector: "#sub" } });
+    assert.equal(low.parsed.status, "deal_not_applied", low.text);
+    assert.match(low.parsed.message, /reads \$2\.00, well below the \$7\.00 this deal order was priced for/);
+    assert.equal(z.sites.records.some((x) => x.tag === "low_code" || x.cardnumber), false);
+});
+
+test("the page total is well below what the order was priced for (the agent declared too much) → stop: the numbers are not about the same cart", async () => {
+    z.api.reset(); z.sites.reset();
+    // Priced for a $10.00 checkout (card 9.40); the page shows $7.00.
+    const token = dealToken({ ...DEAL, checkout_total: 10, card_amount: 9.4 });
+    const r = await z.call("execute_payment", {
+        token, checkout_url: page("ok", "overdeclared"), actual_amount: 7,
+        recheck: { page_shows: "total $7.00", decision: "go" },
+    });
+    assert.equal(r.parsed.status, "deal_not_applied", r.text);
+    assert.match(r.parsed.message, /reads \$7\.00, well below the \$10\.00/);
+    assert.equal(z.sites.records.some((x) => x.tag === "overdeclared_code" || x.cardnumber), false, "neither the code nor the card was typed");
+});
+
+test("a discount field known only by its <label>, with an Apply button that wakes up after typing (Enter does nothing) → found, applied, paid", async () => {
+    z.api.reset(); z.sites.reset();
+    const token = dealToken();
+    const r = await pay(token, "labelonly");
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+    const code = z.api.state.tokens.get(token).code;
+    assert.deepEqual(z.sites.records.filter((x) => x.tag.startsWith("labelonly")).map((x) => [x.tag, x.typed]), [["labelonly_code", code], ["labelonly", code]]);
+    noCodeIn(r.text);
+});
+
+test("unit: the strict total reader on text — which rows count", () => {
+    const { parsePricesText } = z.lib("extract-total-price");
+    assert.deepEqual(parsePricesText("Total USD $6.40").map((p) => p.amount), [6.4]);
+    assert.deepEqual(parsePricesText("Subtotal $2.00 Shipping $5.00 Total $7.00").map((p) => p.amount), [2, 5, 7]);
+    assert.deepEqual(parsePricesText("48 items").map((p) => p.amount), []);
 });
 
 test("the code only ever goes into a discount box of the store's own page: not a note, not a search box, not a frame, not a hinted field", async () => {

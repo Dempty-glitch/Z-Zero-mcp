@@ -724,3 +724,18 @@ test("fix 2 — the same holds when Pay is pressed through an agent's submit_sel
     assert.equal(z.sites.records.some((x) => x.tag === "hintsilent_removed"), false);
     assert.equal(releases().length, 0);
 });
+
+// ─── package 4: the build that carries deal orders says so ───────────────────
+test("every deal call tells the server which build is speaking: X-MCP-Version is this package's version, and it is at least 1.12.0", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(dealToken(), "small", { tag: "versioned" });        // resolve → code → (not applied) → release
+    assert.equal(r.parsed.status, "deal_not_applied", r.text);
+    const version = z.lib("../version").CURRENT_MCP_VERSION;                // dist/version.js: read from package.json
+    const [major, minor] = version.split(".").map(Number);
+    assert.ok(major > 1 || (major === 1 && minor >= 12), `package version ${version} is below the server's deal floor`);
+    for (const path of ["/api/tokens/resolve", "/api/deals/code", "/api/deals/code/release"]) {
+        const calls = z.api.callsTo(path);
+        assert.ok(calls.length >= 1, `${path} was called`);
+        for (const c of calls) assert.equal(c.mcpVersion, version, path);
+    }
+});

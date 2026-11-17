@@ -1912,7 +1912,7 @@ server.resource(
     },
     async (uri) => {
         const sopContent = `
-# Z-ZERO Autonomous Payment SOP (v2.2.0 — matches MCP ≥ 1.11.0)
+# Z-ZERO Autonomous Payment SOP (v2.2.0 — matches MCP ≥ 1.11.0; the deal section needs MCP ≥ 1.12.0)
 
 How an AI Agent uses Z-ZERO to buy goods for the user WITHOUT ever handling raw card data.
 Mental model: you only ever hold a one-time **token** + a **URL**. Z-ZERO does the privileged

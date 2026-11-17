@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Agent Deal channel tests for the MCP (package 2: search_deals).
+# Agent Deal channel tests for the MCP (package 2: search_deals; package 3: deal orders).
 #   npm run test:agent-deal            # builds, then runs this
 #   bash tests/agent-deal/run.sh       # this tree (build first)
 # Same box as the wave-M tests: sandbox-exec with all outbound network denied except
-# loopback, a fake HOME, the fake Z-ZERO API of tests/audit-wave-m/harness. No browser page
-# is opened by these tests.
+# loopback, a fake HOME, the fake Z-ZERO API and the local sites of tests/audit-wave-m/harness.
+# The deal-order tests drive real Chromium (the Playwright cache) against a local checkout page.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"

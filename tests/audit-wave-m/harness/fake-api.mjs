@@ -31,6 +31,8 @@ export async function startFakeApi() {
         calls: [],               // every request: { method, path, search, bearer, body, mcpVersion }
         modes: { failResolve: false },
         routes: new Map(),       // extra routes a test adds: "GET /api/x" → ({ url, body, account }) => [status, json]
+        // Agent Deal orders: (issueBody) => { order_id, checkout_total, discount, card_amount } | { refuse: [status, json] } | { not_recorded: true }
+        dealPricer: null,
     };
     const api = {
         state,
@@ -84,19 +86,28 @@ export async function startFakeApi() {
                 return json(res, 200, { cards: [{ alias: "Card_01", balance: 100, currency: "USDC", mode: "base" }], active_tokens: [] });
             case "POST /api/tokens/issue": {
                 const token = `tok_${crypto.randomBytes(8).toString("hex")}`;
-                state.tokens.set(token, { amount: body.amount, merchant_domain: domainOf(body.merchant), status: "ACTIVE" });
-                return json(res, 200, { token, tx_hash: "0xfeed" });
+                // A deal order: the server computes the amount (the test supplies the arithmetic).
+                const priced = body.deal ? state.dealPricer?.(body) : null;
+                if (priced?.refuse) return json(res, priced.refuse[0], priced.refuse[1]);
+                const deal = priced && !priced.not_recorded ? priced : null;
+                if (!body.deal && typeof body.amount !== "number") return json(res, 400, { error: "Amount must be a number between $1 and $50 USD" });
+                state.tokens.set(token, { amount: deal ? deal.card_amount : (priced?.not_recorded ? priced.card_amount : body.amount), merchant_domain: domainOf(body.merchant), status: "ACTIVE", ...(deal ? { deal } : {}) });
+                return json(res, 200, {
+                    token, tx_hash: "0xfeed",
+                    ...(deal ? { deal: { ...deal, status: "CARD_ISSUED", shop: domainOf(body.merchant), currency: "USD" } } : {}),
+                    ...(priced?.not_recorded ? { deal: { status: "NOT_RECORDED", message: "The card was issued but the deal order could not be recorded." } } : {}),
+                });
             }
             case "POST /api/tokens/purpose": {
                 const t = state.tokens.get(body.token);
                 if (!t) return json(res, 404, { error: "INVALID_TOKEN", message: "Token not found." });
-                return json(res, 200, { criteria: null, authorized_amount: t.amount });
+                return json(res, 200, { criteria: null, authorized_amount: t.amount, ...(t.deal ? { deal: { ...t.deal, status: "CARD_ISSUED" } } : {}) });
             }
             case "POST /api/tokens/resolve": {
                 if (state.modes.failResolve) return json(res, 503, { error: "TEMPORARILY_UNAVAILABLE", message: "Card provider busy." });
                 const t = state.tokens.get(body.token);
                 if (!t || t.status !== "ACTIVE") return json(res, 404, { error: "INVALID_TOKEN", message: "Token not active." });
-                return json(res, 200, { number: FAKE_PAN, exp: FAKE_EXP, cvv: FAKE_CVV, name: "TEST HOLDER", authorized_amount: t.amount, merchant_domain: t.merchant_domain });
+                return json(res, 200, { number: FAKE_PAN, exp: FAKE_EXP, cvv: FAKE_CVV, name: "TEST HOLDER", authorized_amount: t.amount, merchant_domain: t.merchant_domain, ...(t.deal ? { deal: { ...t.deal, status: "CARD_ISSUED" } } : {}) });
             }
             case "POST /api/tokens/burn": {
                 const t = state.tokens.get(body.token);
@@ -126,8 +137,8 @@ export async function startFakeApi() {
 }
 
 /** Seed a token directly (as if request_payment_token had run). */
-export function seedToken(api, { amount, merchant }) {
+export function seedToken(api, { amount, merchant, deal }) {
     const token = `tok_${crypto.randomBytes(8).toString("hex")}`;
-    api.state.tokens.set(token, { amount, merchant_domain: domainOf(merchant), status: "ACTIVE" });
+    api.state.tokens.set(token, { amount, merchant_domain: domainOf(merchant), status: "ACTIVE", ...(deal ? { deal } : {}) });
     return token;
 }

@@ -271,8 +271,26 @@ export async function getDepositAddressesRemote(): Promise<any> {
 const PENDING_ISSUE_WARN_AT = 50;
 const pendingIssueKeys = new Map<string, { key: string; ts: number }>();
 
-function issueFingerprint(cardAlias: string, amount: number, merchant: string): string {
+function issueFingerprint(cardAlias: string, amount: number | string, merchant: string): string {
     return `${cardAlias.trim().toLowerCase()}|${amount}|${merchant.trim().toLowerCase()}`;
+}
+
+/** One line of an Agent Deal order: an item from search_deals and how many. */
+export interface DealLine { deal_item_id: string; quantity: number }
+
+/** A number from the server, or undefined — never NaN, never a string passed along as-is. */
+function num(v: unknown): number | undefined {
+    const n = typeof v === "string" && v.trim() !== "" ? Number(v) : v;
+    return typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
+/** The deal figures of a server answer, shape-checked. undefined when there are none. */
+function dealFiguresOf(d: any): import("./types.js").DealFigures | undefined {
+    if (!d || typeof d !== "object") return undefined;
+    const order_id = typeof d.order_id === "string" ? d.order_id : "";
+    const checkout_total = num(d.checkout_total), discount = num(d.discount), card_amount = num(d.card_amount);
+    if (!order_id || checkout_total === undefined || discount === undefined || card_amount === undefined) return undefined;
+    return { order_id, checkout_total, discount, card_amount };
 }
 
 // UNKNOWN = the request may have reached the server and issued a card even
@@ -287,7 +305,7 @@ function issueOutcomeUnknown(data: any): boolean {
 
 export async function issueTokenRemote(
     cardAlias: string,
-    amount: number,
+    amount: number | undefined,
     merchant: string,
     intent?: {
         cart?: Array<{ title: string; qty: number; unit_price?: number; url?: string }>;
@@ -296,7 +314,9 @@ export async function issueTokenRemote(
         ship_to?: string;
     }
 ,
-    opts: { merchantCountry?: string } = {}
+    // `deal` + `listTotal` make this an Agent Deal order: the SERVER computes the card amount
+    // (checkout total − deal discount) and `amount` is not sent at all.
+    opts: { merchantCountry?: string; deal?: DealLine[]; listTotal?: number } = {}
 ): Promise<any | null> {
     // Base AA Flow (reversed from custodial):
     // 1. Create Partner card first (reservation)
@@ -306,7 +326,8 @@ export async function issueTokenRemote(
 
     // Reuse the pending key when the previous identical attempt has no known
     // outcome — for as long as that stays true, however long it takes.
-    const fp = issueFingerprint(cardAlias, amount, merchant);
+    const isDeal = Array.isArray(opts.deal) && opts.deal.length > 0;
+    const fp = issueFingerprint(cardAlias, isDeal ? `deal:${JSON.stringify(opts.deal)}:${opts.listTotal}` : (amount as number), merchant);
     const pending = pendingIssueKeys.get(fp);
     const idempotencyKey = pending?.key ?? crypto.randomUUID();
     if (!pending) {
@@ -318,7 +339,7 @@ export async function issueTokenRemote(
 
     const data = await apiRequest('/api/tokens/issue', 'POST', {
         card_alias: cardAlias,
-        amount,
+        ...(isDeal ? { deal: opts.deal, list_total: opts.listTotal } : { amount }),
         merchant,
         idempotency_key: idempotencyKey,
         ...(opts.merchantCountry ? { merchant_country: opts.merchantCountry } : {}),
@@ -337,10 +358,26 @@ export async function issueTokenRemote(
     if (!data) return null;
     if (data.error) return data;
 
+    // A deal order: the amount is whatever the server computed and recorded. A server that
+    // issued a card but could not record the order says so (deal.status NOT_RECORDED) — the
+    // caller cancels that card. A server too old to know deals refuses the request above
+    // (no `amount`), so "asked for a deal, got a card without one" can only be a broken server.
+    const deal = isDeal ? dealFiguresOf(data.deal) : undefined;
+    if (isDeal && !deal) {
+        return {
+            error: "DEAL_NOT_RECORDED",
+            token: typeof data.token === "string" ? data.token : undefined,
+            message: typeof data.deal?.message === "string"
+                ? data.deal.message
+                : "The card was issued but the server did not confirm the deal order.",
+        };
+    }
+
     return {
         token: data.token,
         card_alias: cardAlias,
-        amount,
+        amount: deal ? deal.card_amount : amount,
+        ...(deal ? { deal } : {}),
         merchant,
         created_at: Date.now(),
         ttl_seconds: 3600,
@@ -404,7 +441,36 @@ export async function resolveTokenRemote(token: string): Promise<CardData | null
         intent_id: data.intent_id || undefined,      // Primitive 1 linkage (if server supports it)
         intent_hash: data.intent_hash || undefined,
         merchant_domain: typeof data.merchant_domain === "string" ? data.merchant_domain : null,
+        // Present only for a card issued for an Agent Deal order.
+        ...(dealFiguresOf(data.deal) ? { deal: dealFiguresOf(data.deal) } : {}),
     };
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Deal code: the single-use discount code of a deal order, for the card filler only.
+// The code is a secret like a card number: it goes from here into the checkout form and
+// nowhere else — callers must never put it in a tool result, an error or a log.
+// ──────────────────────────────────────────────────────────────────────────────
+export async function getDealCodeRemote(token: string): Promise<
+    | { ok: true; code: string | null; card_amount: number; checkout_total: number }
+    | { ok: false; error: string; status?: number; message: string; retryable: boolean }
+> {
+    const data = await internalApiRequest('/api/deals/code', 'POST', { token });
+    if (!data || data.error) {
+        return {
+            ok: false,
+            error: String(data?.error || "NO_ANSWER"),
+            status: typeof data?.status === "number" ? data.status : undefined,
+            message: typeof data?.message === "string" ? data.message : "The server did not answer.",
+            retryable: data?.error === "NETWORK_ERROR" || data?.error === "DEAL_CODE_IN_PROGRESS" || data?.status === 502 || data?.status === 503,
+        };
+    }
+    const card_amount = num(data.card_amount), checkout_total = num(data.checkout_total);
+    const code = data.code === null ? null : (typeof data.code === "string" && /^[A-Z0-9][A-Z0-9-]{5,39}$/.test(data.code) ? data.code : undefined);
+    if (card_amount === undefined || checkout_total === undefined || code === undefined) {
+        return { ok: false, error: "BAD_ANSWER", message: "The server's answer could not be used.", retryable: false };
+    }
+    return { ok: true, code, card_amount, checkout_total };
 }
 
 // ──────────────────────────────────────────────────────────────────────────────

@@ -163,8 +163,8 @@ Older self-hosted backends without the rotate endpoint keep working — the past
 
 | Tool | Description |
 |------|-------------|
-| `request_payment_token` | Issue a JIT single-use virtual-card token for a specific amount (1hr TTL). Pass `cart`, `criteria`, and `ship_to` to create the signed issuance record |
-| `execute_payment` | **Two calls required:** first without `recheck` returns the locked criteria and charges nothing; second supplies `recheck: { page_shows, decision: go\|pause }`. `pause` does not fill the card; confirmed `go` returns a signed receipt |
+| `request_payment_token` | Issue a JIT single-use virtual-card token for a specific amount (1hr TTL). Pass `cart`, `criteria`, and `ship_to` to create the signed issuance record. For a deal found with `search_deals`, pass `deal` + `list_total` instead of `amount`: the server computes the card amount (checkout total − deal discount) |
+| `execute_payment` | **Two calls required:** first without `recheck` returns the locked criteria and charges nothing; second supplies `recheck: { page_shows, decision: go\|pause }`. `pause` does not fill the card; confirmed `go` returns a signed receipt. For a deal order the single-use discount code is entered by Z-ZERO in the same isolated browser and the total is checked before the card is typed; the agent never sees the code |
 | `cancel_payment_token` | Cancel an unused token and refund to wallet |
 | `request_human_approval` | Pause and request human confirmation before proceeding |
 

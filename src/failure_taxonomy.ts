@@ -200,6 +200,10 @@ export function classifyBridgeResult(
             return { failure_class: "form_changed", step: "fill_form" };
         case "blocked":
             return { failure_class: "intent_mismatch", step: "navigate" };
+        case "deal_not_applied":
+            // A deal order whose discount could not be confirmed on the page; the card was not typed.
+            if (/no discount code field|could not be entered/i.test(msg)) return { failure_class: "form_changed", step: "pre_steps" };
+            return { failure_class: "price_changed", step: "pre_steps" };
         case "error":
             if (/timeout|timed out/i.test(msg)) return { failure_class: "timeout", step: "navigate" };
             if (BOT_RE.test(msg)) return { failure_class: "bot_detected", step: "navigate" };

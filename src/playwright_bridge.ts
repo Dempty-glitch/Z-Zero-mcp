@@ -1,11 +1,12 @@
 // Playwright Bridge - The "Invisible Hand"
 // Securely injects card data into checkout forms without exposing it to AI
 
-import type { CardData, PaymentResult, CheckoutHints } from "./types.js";
+import type { CardData, PaymentResult, CheckoutHints, DealPayment } from "./types.js";
 import { withTimeout, TimeoutError } from "./lib/with-timeout.js";
 import { launchBrowser } from "./lib/browser.js";
 import { checkPaymentPage, isTrustedCardFrame, type LockCheck } from "./lib/domain-lock.js";
 import { scrubCardValues } from "./failure_taxonomy.js";
+import { extractTotalPrice } from "./lib/extract-total-price.js";
 
 const CHECKOUT_HARD_TIMEOUT_MS = 60_000; // 60s absolute cap — prevents slow-loris attacks
 const PAGE_DETAIL_MAX = 300;
@@ -24,15 +25,23 @@ type ElementHandle = import("playwright").ElementHandle;
  * can echo the number back as its "order number". Every string leaving here goes
  * through finish(), which strips this card's own number and CVV, then every
  * other card-shaped number.
+ *
+ * `deal` (Agent Deal orders): before any card field is touched, in this same isolated
+ * browser, the order's single-use discount code is typed into the store's discount field
+ * and the page total is checked against the card amount. No field, a refused code, or a
+ * total above the card amount → the card is NOT typed (status 'deal_not_applied'). The
+ * code is a secret like the card number and is stripped from everything returned too.
  */
 export async function fillCheckoutForm(
     checkoutUrl: string,
     cardData: CardData,
     existingPage?: Page,
-    hints?: CheckoutHints
+    hints?: CheckoutHints,
+    deal?: DealPayment
 ): Promise<PaymentResult> {
     // Kept only to scrub output; the bridge wipes cardData itself.
-    const secrets = { number: cardData.number, cvv: cardData.cvv };
+    const secrets: Secrets = { number: cardData.number, cvv: cardData.cvv, code: deal?.code ?? undefined };
+    const dealState: DealState = {};
     let browser: import("playwright").Browser | null = null;
     let page: Page;
 
@@ -45,7 +54,7 @@ export async function fillCheckoutForm(
             page = await context.newPage();
         }
         const result = await withTimeout(
-            _fillCheckoutFormInner(page, checkoutUrl, cardData, hints),
+            _fillCheckoutFormInner(page, checkoutUrl, cardData, hints, deal, dealState),
             CHECKOUT_HARD_TIMEOUT_MS,
             'fillCheckoutForm',
             async () => {
@@ -53,7 +62,8 @@ export async function fillCheckoutForm(
                 if (browser) await browser.close().catch(() => {});
             }
         );
-        return finish(result, secrets);
+        // Deal orders: the total read off the page after the code was applied.
+        return finish(dealState.total !== undefined ? { ...result, amount: dealState.total } : result, secrets);
     } catch (err: unknown) {
         if (err instanceof TimeoutError) {
             return finish({
@@ -73,17 +83,36 @@ export async function fillCheckoutForm(
         // Wipe the copy too: fill is over, nothing needs the values any more.
         secrets.number = "";
         secrets.cvv = "";
+        secrets.code = undefined;
     }
 }
 
-/** Last stop before a result leaves the bridge: no card value in any string. */
-function finish(r: PaymentResult, secrets: { number?: string; cvv?: string }): PaymentResult {
-    const out: PaymentResult = { ...r, message: scrubCardValues(r.message, secrets) };
+type Secrets = { number?: string; cvv?: string; code?: string };
+type DealState = { total?: number };
+
+/**
+ * Cut a deal code out of a text, however the page spelled it: any letter case, the dashes
+ * kept, dropped, or turned into spaces. A page shows the applied code back ("ZZ-… applied"),
+ * and a Playwright error quotes the value it was typing.
+ */
+export function hideDealCode(text: string, code: string | undefined): string {
+    if (!text || !code) return text;
+    // Only letters and digits go into the pattern (a code is A–Z, 0–9 and dashes), so nothing needs escaping.
+    const parts = code.split("-").map((p) => p.replace(/[^A-Za-z0-9]/g, "")).filter(Boolean);
+    if (parts.length === 0) return text;
+    return text.replace(new RegExp(parts.join("[\\s-]{0,3}"), "gi"), "[DEAL_CODE]");
+}
+
+/** Last stop before a result leaves the bridge: no card value and no deal code in any string. */
+function finish(r: PaymentResult, secrets: Secrets): PaymentResult {
+    // The code is cut out FIRST: card scrubbing must not chew a piece out of it and leave the rest readable.
+    const out: PaymentResult = { ...r, message: scrubCardValues(hideDealCode(r.message, secrets.code), secrets) };
     if (r.page_detail) {
-        out.page_detail = scrubCardValues(r.page_detail, secrets).slice(0, PAGE_DETAIL_MAX);
+        out.page_detail = scrubCardValues(hideDealCode(r.page_detail, secrets.code), secrets).slice(0, PAGE_DETAIL_MAX);
     }
     if (r.receipt_id !== undefined) {
-        out.receipt_id = cleanReceiptId(r.receipt_id, secrets);
+        // An "order number" that holds the code is dropped outright, like one that holds the card.
+        out.receipt_id = hideDealCode(r.receipt_id, secrets.code) === r.receipt_id ? cleanReceiptId(r.receipt_id, secrets) : undefined;
     }
     return out;
 }
@@ -434,12 +463,184 @@ async function clickIfStillLocked(gate: CardGate, btn: ElementHandle): Promise<L
     return 'not_clicked';
 }
 
+// ============================================================
+// DEAL CODE — typing the single-use discount code (Agent Deal orders)
+//
+// The code is a secret: it is typed into ONE kind of place only — a visible text input on
+// the main page of the locked store that is, by its own attributes, a discount / promo /
+// coupon field. Never a frame, never a textarea or a search box, never a card field; a
+// hint selector is held to the same rule. Then the page total is read (visible text only,
+// lib/extract-total-price) until it is within the card amount, or the wait runs out.
+// ============================================================
+const DISCOUNT_FIELD_SHAPE = /discount|coupon|promo|voucher|reduction|redeem|gift.?card/i;
+const DISCOUNT_SELECTORS = [
+    'input[name="reductions"]',                      // Shopify checkout
+    'input[name*="discount" i]', 'input[id*="discount" i]', 'input[placeholder*="discount" i]', 'input[aria-label*="discount" i]',
+    'input[name*="coupon" i]', 'input[id*="coupon" i]', 'input[placeholder*="coupon" i]', 'input[aria-label*="coupon" i]',
+    'input[name*="promo" i]', 'input[id*="promo" i]', 'input[placeholder*="promo" i]', 'input[aria-label*="promo" i]',
+];
+const DEAL_TOTAL_WAIT_MS = 10_000;
+const DEAL_TOTAL_POLL_MS = 500;
+// The page saying the code did not take. Deliberately specific to codes.
+const CODE_REFUSED_RE = /(?:enter|use) a valid (?:discount|promo|coupon)|(?:discount|promo|coupon)(?: code)? (?:is(?:n.t| not) valid|is invalid|not valid|has expired|expired|couldn.t be (?:used|applied)|can.t be (?:used|applied)|isn.t available|not applicable|does(?:n.t| not) apply)|invalid (?:discount|promo|coupon)|unable to find a valid discount|minimum (?:purchase|order|subtotal)[^.]{0,40}(?:required|not met)/i;
+
+type DealApplied =
+    | { ok: true; total: number }
+    | { ok: false; reason: string; detail?: string; blocked?: boolean };
+
+async function isDiscountField(gate: CardGate, page: Page, el: ElementHandle): Promise<boolean> {
+    if (gate.moved()) return false;
+    const frame = await el.ownerFrame().catch(() => null);
+    if (!frame || frame !== page.mainFrame()) return false;
+    const info = await el.evaluate((e) => {
+        const a = (n: string) => (e as HTMLElement).getAttribute(n) || "";
+        return {
+            tag: (e as HTMLElement).tagName.toLowerCase(),
+            type: ((e as HTMLInputElement).type || "text").toLowerCase(),
+            attrs: [a("autocomplete"), a("name"), a("id"), a("placeholder"), a("aria-label")].join(" "),
+        };
+    }).catch(() => null);
+    if (!info || info.tag !== "input" || !["text", "search"].includes(info.type)) return false;
+    if (!DISCOUNT_FIELD_SHAPE.test(info.attrs)) return false;
+    // A field that also reads as a card field is not where a code goes.
+    if (FIELD_SHAPE.number.test(info.attrs) || FIELD_SHAPE.cvv.test(info.attrs)) return false;
+    return isHumanVisible(el);
+}
+
+async function applyDealCode(page: Page, gate: CardGate, deal: DealPayment, hints?: CheckoutHints): Promise<DealApplied> {
+    const moved = (): DealApplied | null => {
+        const m = gate.moved();
+        return m && !m.ok ? { ok: false, blocked: true, reason: m.reason } : null;
+    };
+    const stop = moved();
+    if (stop) return stop;
+    const max = deal.maxTotal;
+    const within = (n: number) => n <= max + 0.005;
+    const usd = (n: number) => "$" + n.toFixed(2);
+
+    /** The visible USD total, polled for up to `ms`. null = unreadable; "non_usd" = another currency. */
+    const readTotal = async (ms: number): Promise<number | null | "non_usd"> => {
+        const until = Date.now() + ms;
+        let sawNonUsd = false;
+        for (;;) {
+            const price = await extractTotalPrice(page).catch(() => null);
+            if (price && price.currency === "USD") return price.amount;
+            if (price) sawNonUsd = true;
+            if (Date.now() >= until) return sawNonUsd ? "non_usd" : null;
+            await page.waitForTimeout(DEAL_TOTAL_POLL_MS);
+        }
+    };
+    const NOT_USD: DealApplied = { ok: false, reason: "The checkout total is not shown in US dollars, so it could not be checked against the deal order. The card was NOT typed and nothing was charged." };
+
+    // 1. The total BEFORE the code: the page must not ask for more than the order was priced for.
+    //    (It is also the number the drop is measured from — see step 3.)
+    const before = await readTotal(3_000);
+    if (before === "non_usd") return NOT_USD;
+    if (before === null) {
+        return { ok: false, reason: "The checkout total could not be read, so it could not be checked against the deal order. The card was NOT typed and nothing was charged." };
+    }
+    if (before > deal.listTotal + 0.005) {
+        return {
+            ok: false,
+            reason: `The checkout total is ${usd(before)}, above the ${usd(deal.listTotal)} this deal order was priced for. ` +
+                "The card was NOT typed, the discount code was not used, and nothing was charged. The cart, shipping or price differs from the order: cancel the token and request a new one with the total the page shows now.",
+        };
+    }
+    if (deal.code === null) {
+        // A deal with nothing to type: the total as it stands must fit the card.
+        return within(before)
+            ? { ok: true, total: before }
+            : { ok: false, reason: `The checkout total is ${usd(before)}, above the card amount ${usd(max)}. The card was NOT typed and nothing was charged.` };
+    }
+
+    // 2. Type the code — into a discount field of the store's own page, nowhere else.
+    {
+        let field: ElementHandle | null = null;
+        const candidates = [...(isPlainCss(hints?.discount_selector) ? [hints!.discount_selector as string] : []), ...DISCOUNT_SELECTORS];
+        for (const selector of candidates) {
+            let els: ElementHandle[] = [];
+            try { els = (await page.$$(selector)) as ElementHandle[]; } catch { /* a selector the page cannot run */ }
+            for (const el of els) {
+                if (await isDiscountField(gate, page, el)) { field = el; break; }
+            }
+            if (field) break;
+        }
+        if (!field) {
+            return {
+                ok: false,
+                reason: "No discount code field was found on the checkout page, so the deal discount could not be applied. " +
+                    "The card was NOT typed and nothing was charged. If the field is behind a toggle (e.g. \"Show order summary\"), " +
+                    "pass a pre_steps selector that opens it and a discount_selector hint, then try again.",
+            };
+        }
+        try {
+            await field.fill(deal.code);
+            const applyBtn = isPlainCss(hints?.discount_apply_selector) ? await page.$(hints!.discount_apply_selector as string).catch(() => null) : null;
+            if (applyBtn && (await applyBtn.ownerFrame().catch(() => null)) === page.mainFrame() && await applyBtn.isVisible().catch(() => false)) {
+                await applyBtn.click();
+            } else {
+                await field.press("Enter");
+            }
+        } catch {
+            // Never rethrow or quote: a Playwright error carries the value it was typing.
+            return { ok: false, reason: "The discount code could not be entered on the checkout page. The card was NOT typed and nothing was charged." };
+        }
+    }
+
+    // 3. Watch the total. The code counts as applied only when the total has DROPPED by the
+    //    order's discount (a total that was already under the card amount proves nothing) AND
+    //    is within the card amount. Otherwise: the page refuses the code, or time runs out.
+    const dropped = (n: number) => n <= before - deal.discount + 0.01;
+    let last: number | null = null;
+    let nonUsd = false;
+    const deadline = Date.now() + DEAL_TOTAL_WAIT_MS;
+    for (;;) {
+        const gone = moved();
+        if (gone) return gone;
+        const price = await extractTotalPrice(page).catch(() => null);
+        if (price) {
+            nonUsd = price.currency !== "USD";
+            last = nonUsd ? null : price.amount;
+            if (last !== null && dropped(last) && within(last)) return { ok: true, total: last };
+        }
+        const text = await readableText(page).catch(() => "");
+        const refused = CODE_REFUSED_RE.exec(text);
+        if (refused) {
+            return {
+                ok: false,
+                reason: "The shop did not accept the deal's discount code. The card was NOT typed and nothing was charged.",
+                detail: text.slice(Math.max(0, refused.index - 60), refused.index + 160),
+            };
+        }
+        if (Date.now() >= deadline) break;
+        await page.waitForTimeout(DEAL_TOTAL_POLL_MS);
+    }
+    if (nonUsd) return NOT_USD;
+    if (last === null) {
+        return { ok: false, reason: "The checkout total could not be read after the discount code was entered, so it could not be checked against the card amount. The card was NOT typed and nothing was charged." };
+    }
+    if (!dropped(last)) {
+        return {
+            ok: false,
+            reason: `The discount code was entered but the checkout total did not come down (it shows ${usd(last)}; the deal takes ${usd(deal.discount)} off). ` +
+                "The card was NOT typed and nothing was charged. The code may not apply to this cart (different items or quantity than the deal order).",
+        };
+    }
+    return {
+        ok: false,
+        reason: `After the discount code the checkout total is ${usd(last)}, above the card amount ${usd(max)}. ` +
+            "The card was NOT typed and nothing was charged. The cart may differ from the deal order (items, quantity, shipping), or the price changed.",
+    };
+}
+
 /** Internal implementation — called by fillCheckoutForm inside a timeout wrapper */
 async function _fillCheckoutFormInner(
     page: Page,
     checkoutUrl: string,
     cardData: CardData,
-    hints?: CheckoutHints
+    hints?: CheckoutHints,
+    deal?: DealPayment,
+    dealState: DealState = {}
 ): Promise<PaymentResult> {
     const gate = new CardGate(page, cardData.merchant_domain);
     try {
@@ -489,6 +690,25 @@ async function _fillCheckoutFormInner(
         const lock = gate.arm();
         if (!lock.ok) {
             return { success: false, status: "blocked", message: lock.reason };
+        }
+
+        // ============================================================
+        // DEAL ORDER — the discount comes BEFORE the card (design: the card is for the
+        // discounted total, so a card typed without the discount can only be declined or
+        // overpay). Same browser, same locked page. Anything short of "the code is on the
+        // page and the total is within the card amount" stops here: no card field is touched.
+        // ============================================================
+        if (deal) {
+            const applied = await applyDealCode(page, gate, deal, hints);
+            if (!applied.ok) {
+                return {
+                    success: false,
+                    status: applied.blocked ? "blocked" : "deal_not_applied",
+                    message: applied.reason,
+                    ...(applied.detail ? { page_detail: applied.detail } : {}),
+                };
+            }
+            dealState.total = applied.total;
         }
 
         let filledFields = 0;

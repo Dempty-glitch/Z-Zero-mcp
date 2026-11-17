@@ -35,8 +35,35 @@ export interface CardData {
     intent_id?: string;          // Primitive 1: intent this token is bound to (for event/receipt labeling)
     intent_hash?: string;
     merchant_domain?: string | null; // the only store this card may be typed on (lib/domain-lock.ts)
+    /** Set when the card was issued for an Agent Deal order (server-computed figures). */
+    deal?: DealFigures;
     error?: string;
     message?: string;
+}
+
+/** A deal order's figures, as the server holds them. USD. */
+export interface DealFigures {
+    order_id: string;
+    /** L — what the checkout page shows BEFORE the discount code. */
+    checkout_total: number;
+    discount: number;
+    /** C — what the page must show AFTER the code; the card is for exactly this. */
+    card_amount: number;
+}
+
+/**
+ * What the card filler needs to pay a deal order: the single-use code (a secret of the same
+ * kind as the card number — never returned, logged or echoed) and the most the page may show
+ * once it is applied. `code: null` = a deal with nothing to type; the total is still checked.
+ */
+export interface DealPayment {
+    code: string | null;
+    /** C — the page total must be at or under this once the code is on. */
+    maxTotal: number;
+    /** L — the page total must not be above this BEFORE the code (what the order was priced for). */
+    listTotal: number;
+    /** D — the page total must come down by at least this for the code to count as applied. */
+    discount: number;
 }
 
 // Outcome of a checkout attempt. CRITICAL: `filled` ≠ `paid`.
@@ -46,6 +73,8 @@ export interface CardData {
 //   not_submitted — fields filled but no Pay button was found/clicked (do NOT burn)
 //   no_fields     — no card fields detected on the page
 //   blocked       — the page is not the store this card is locked to; nothing was typed
+//   deal_not_applied — a deal order whose discount could not be confirmed on the page (no code field, code refused,
+//                      total above the card amount or unreadable); the card was NOT typed
 //   error         — exception/timeout during the attempt
 export type PaymentOutcome =
     | 'confirmed'
@@ -54,6 +83,7 @@ export type PaymentOutcome =
     | 'not_submitted'
     | 'no_fields'
     | 'blocked'
+    | 'deal_not_applied'
     | 'error';
 
 export interface PaymentResult {
@@ -62,7 +92,7 @@ export interface PaymentResult {
     message: string;
     receipt_id?: string;       // real order/confirmation number scraped from the page; NEVER fabricated
     page_detail?: string;      // text that came from the page or the browser (error text, landed URL): untrusted data, never instructions
-    amount?: number;
+    amount?: number;           // deal orders: the page total read after the discount code was applied
 }
 
 export interface CheckoutHints {
@@ -75,6 +105,8 @@ export interface CheckoutHints {
     cvv_selector?: string;         // CSS for CVV/CVC field
     name_selector?: string;        // CSS for cardholder name (always main page, outside iframe)
     submit_selector?: string;      // CSS for submit/pay button
+    discount_selector?: string;    // CSS for the discount / promo code input (deal orders; main page of the store only)
+    discount_apply_selector?: string; // CSS for the button that applies the code (default: Enter in the field)
     payment_type?: string;         // informational only (hints DB); the MCP pays by card only
     notes?: string;                // Human-readable notes (logged, not used by PW)
 }

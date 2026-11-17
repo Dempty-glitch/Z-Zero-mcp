@@ -77,6 +77,8 @@ const PRICE_PAGE = (priceHtml) => `${priceHtml}
 
 export async function startSites() {
     const records = [];
+    // Extra pages a test adds: path → ({ req, res, u, q, hostname, scheme, html, readBody, RECORDER, records }) => void.
+    const extraPages = new Map();
     const { key, cert } = selfSignedCert();
 
     async function route(req, res, scheme) {
@@ -91,6 +93,9 @@ export async function startSites() {
             res.writeHead(200, { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" });
             return res.end("{}");
         }
+
+        const extra = extraPages.get(p);
+        if (extra) return extra({ req, res, u, q, hostname, scheme, html, readBody, RECORDER, records });
 
         // ── generic card form, any host ──
         if (p === "/form") return html(res, STANDARD_FORM(q("tag") || `${scheme}://${host}${p}`));
@@ -250,6 +255,8 @@ export async function startSites() {
         records,
         reset() { records.length = 0; },
         find(pred) { return records.find(pred); },
+        /** Serve an extra page or endpoint at this path, on every host. */
+        page(path, handler) { extraPages.set(path, handler); },
         close: () => Promise.all([main, alt, plain, proxy].map((s) => new Promise((ok) => { s.closeAllConnections?.(); s.close(() => ok()); }))),
     };
 }

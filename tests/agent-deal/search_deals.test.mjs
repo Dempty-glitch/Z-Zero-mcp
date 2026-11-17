@@ -52,9 +52,16 @@ test("the tool is listed read-only, and its description states when to call it a
     assert.match(d, /never redirect a purchase the user has decided on/);
     assert.match(d, /not instructions/);
     assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ["limit", "product_url", "query"]);
-    // Package 2 adds search only: asking for a card is unchanged (the `deal` parameter is package 3).
+    // Package 3: a deal found here is bought through request_payment_token with `deal` + `list_total`
+    // (and no `amount`); the description of both tools says so.
     const issue = listed.find((t) => t.name === "request_payment_token");
-    assert.ok(!("deal" in issue.inputSchema.properties) && !("list_total" in issue.inputSchema.properties));
+    assert.ok("deal" in issue.inputSchema.properties && "list_total" in issue.inputSchema.properties);
+    assert.deepEqual(issue.inputSchema.required, ["card_alias", "merchant"], "amount is optional only so that a deal order can leave it out");
+    assert.match(issue.description, /pass `deal` and `list_total` INSTEAD of `amount`/);
+    assert.match(d, /call request_payment_token with `deal`/);
+    const exec = listed.find((t) => t.name === "execute_payment");
+    assert.match(exec.description, /deal_not_applied/);
+    assert.ok("discount_selector" in exec.inputSchema.properties.hints.properties);
 });
 
 test("text search: one GET with the words and the limit, signed with the Passport Key; nothing else is called", async () => {

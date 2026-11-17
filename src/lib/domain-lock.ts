@@ -119,6 +119,25 @@ export function checkPaymentPage(pageUrl: string, lockedDomain: string | null | 
 }
 
 /**
+ * Where a DEAL CODE may be typed: the locked store's own site and nowhere else. Narrower
+ * than the card's rule on purpose. A card may follow the store to a hosted payment page
+ * (Stripe Checkout, PayPal, shop.app …); a discount code of that store means nothing there,
+ * and those pages have "promotion code" fields of their own — typing it into one would hand
+ * the store's single-use code to a third party's form.
+ */
+export function checkDealCodePage(pageUrl: string, lockedDomain: string | null | undefined): LockCheck {
+    if (!lockedDomain) return noLock();
+    const host = publicHostOf(pageUrl);
+    if (host && sameSite(host, lockedDomain)) return { ok: true };
+    return {
+        ok: false,
+        reason:
+            `The checkout is on ${describe(pageUrl)}, not on https://${lockedDomain}. A deal's discount code is only entered on the store's own site ` +
+            `(never on a hosted payment page), so the discount could not be applied. The card was NOT typed and nothing was charged.`,
+    };
+}
+
+/**
  * Card-field iframe providers. Exact provider domains only: `.shopify.com` was
  * here and covers cdn.shopify.com, where any store uploads files — an uploaded
  * SVG served from there passed as a "card frame" (audit T11 F4 / T19).

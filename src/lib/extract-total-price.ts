@@ -155,6 +155,18 @@ export async function extractTotalPrice(page: Page): Promise<DetectedPrice | nul
     return null;
 }
 
+/**
+ * A total row often carries a second line under its label: "Including $0.35 in taxes",
+ * "(incl. $1.20 VAT)". That figure is not a total. It is taken out before the prices of a
+ * row are counted — otherwise the row reads as two prices (so it is thrown away as unclear),
+ * and its label cell, which holds only the tax figure, reads as a "total" of $0.35.
+ * Only a note of that exact shape goes: "including shipping $7.00" is left alone.
+ */
+export function dropTaxNote(text: string): string {
+    return text.replace(/\(?\b(?:including|includes|incl\.?|inc\.?)\s+(?:[A-Z]{3}\s*)?[$€£¥]?\s?\d[\d.,]*\s*(?:[A-Z]{3}\s+)?(?:(?:in|of)\s+)?(?:taxes|tax|vat|gst|hst|duties)\b\)?/gi, " ")
+        .replace(/\s+/g, " ").trim();
+}
+
 /** Every price in a string, in order (same rules as parsePriceText, which returns only the first). */
 export function parsePricesText(text: string): DetectedPrice[] {
     const out: DetectedPrice[] = [];
@@ -247,7 +259,7 @@ export async function extractCheckoutTotalStrict(page: Page, selector?: string):
     }, selector ?? null).catch(() => []);
 
     for (const kind of ["hint", "known", "row"] as const) {
-        const prices = found.filter((f) => f.kind === kind).map((f) => parsePricesText(f.text));
+        const prices = found.filter((f) => f.kind === kind).map((f) => parsePricesText(dropTaxNote(f.text)));
         // Only texts that hold exactly one price say something unmistakable.
         const single = prices.filter((p) => p.length === 1).map((p) => p[0]);
         if (single.length === 0) continue;

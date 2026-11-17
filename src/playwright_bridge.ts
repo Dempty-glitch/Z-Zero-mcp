@@ -4,7 +4,7 @@
 import type { CardData, PaymentResult, CheckoutHints, DealPayment } from "./types.js";
 import { withTimeout, TimeoutError } from "./lib/with-timeout.js";
 import { launchBrowser } from "./lib/browser.js";
-import { checkPaymentPage, isTrustedCardFrame, type LockCheck } from "./lib/domain-lock.js";
+import { checkPaymentPage, checkDealCodePage, isTrustedCardFrame, type LockCheck } from "./lib/domain-lock.js";
 import { scrubCardValues } from "./failure_taxonomy.js";
 import { extractCheckoutTotalStrict } from "./lib/extract-total-price.js";
 
@@ -43,7 +43,34 @@ export async function fillCheckoutForm(
     const secrets: Secrets = { number: cardData.number, cvv: cardData.cvv, code: deal?.code ?? undefined };
     const dealState: DealState = {};
     let browser: import("playwright").Browser | null = null;
-    let page: Page;
+    let page: Page | undefined;
+    const lockedDomain = cardData.merchant_domain;
+    /**
+     * What becomes of the deal code after an attempt that was NOT confirmed (founder decision
+     * 17/11/2026 — a code must not stay usable after a payment that did not happen):
+     *
+     *   'release'  nothing was submitted, or the shop said no outright. No order can exist, so
+     *              the code is taken back at once: off the checkout if the page has a control
+     *              for it (below, best effort), and the caller asks the server to delete it at
+     *              the shop.
+     *   'hold'     Pay was pressed (or may have been) and the shop did not say "declined":
+     *              status 'unconfirmed', or a browser error / timeout after the press. An order
+     *              MAY exist at the shop with this code on it. Taking the code off the page or
+     *              deleting it now would destroy the one thing that tells the two cases apart —
+     *              so it is left exactly as it is until the order's fate is known (the server's
+     *              REVIEW road: the order sweep and the close hooks ask the shop whether the
+     *              code was used).
+     */
+    const settleDealCode = async (r: PaymentResult): Promise<PaymentResult> => {
+        if (!deal || deal.code === null || (r.success && r.status === 'confirmed')) return r;
+        const orderMayExist = dealState.payPressed === true && r.status !== 'declined';
+        if (orderMayExist) return { ...r, deal_code_next: 'hold' };
+        if (dealState.codeEntered && page) {
+            // Never lets a failure here replace or delay the real result by more than a moment.
+            await withTimeout(removeDealCodeFromPage(page, lockedDomain, deal.code), DEAL_REMOVE_TIMEOUT_MS, 'removeDealCode').catch(() => {});
+        }
+        return { ...r, deal_code_next: 'release' };
+    };
 
     try {
         if (existingPage) {
@@ -63,21 +90,21 @@ export async function fillCheckoutForm(
             }
         );
         // Deal orders: the total read off the page after the code was applied.
-        return finish(dealState.total !== undefined ? { ...result, amount: dealState.total } : result, secrets);
+        return finish(await settleDealCode(dealState.total !== undefined ? { ...result, amount: dealState.total } : result), secrets);
     } catch (err: unknown) {
         if (err instanceof TimeoutError) {
-            return finish({
+            return finish(await settleDealCode({
                 success: false,
                 status: 'error',
                 message: `Checkout timed out after ${CHECKOUT_HARD_TIMEOUT_MS / 1000}s. The merchant page may be too slow or blocking automation.`,
-            }, secrets);
+            }), secrets);
         }
-        return finish({
+        return finish(await settleDealCode({
             success: false,
             status: 'error',
             message: 'The browser failed during the checkout attempt.',
             page_detail: err instanceof Error ? err.message : String(err),
-        }, secrets);
+        }), secrets);
     } finally {
         if (browser) await browser.close().catch(() => {});
         // Wipe the copy too: fill is over, nothing needs the values any more.
@@ -88,7 +115,14 @@ export async function fillCheckoutForm(
 }
 
 type Secrets = { number?: string; cvv?: string; code?: string };
-type DealState = { total?: number };
+type DealState = {
+    /** The page total read after the code was applied. */
+    total?: number;
+    /** The code was typed (or typing began) on the page. */
+    codeEntered?: boolean;
+    /** A Pay button was pressed, or may have been. From here on an order may exist at the shop. */
+    payPressed?: boolean;
+};
 
 /**
  * Cut a deal code out of a text, however the page spelled it: any letter case, the dashes
@@ -457,11 +491,17 @@ function outcomeToResult(
 }
 
 /** Click the pay button only while the page is still the one we locked to. */
-async function clickIfStillLocked(gate: CardGate, btn: ElementHandle): Promise<LockCheck | 'clicked' | 'not_clicked'> {
+async function clickIfStillLocked(gate: CardGate, btn: ElementHandle, dealState?: DealState): Promise<LockCheck | 'clicked' | 'not_clicked'> {
     const moved = gate.moved();
     if (moved) return moved;
     try {
-        if (await btn.isVisible()) { await btn.click(); return 'clicked'; }
+        if (await btn.isVisible()) {
+            // Marked BEFORE the click: a click that throws may still have gone through, and
+            // "Pay may have been pressed" is what decides whether a deal code is taken back.
+            if (dealState) dealState.payPressed = true;
+            await btn.click();
+            return 'clicked';
+        }
     } catch { /* covered, detached, … — treat as not clicked */ }
     return 'not_clicked';
 }
@@ -514,13 +554,27 @@ async function isDiscountField(gate: CardGate, page: Page, el: ElementHandle): P
     return isHumanVisible(el);
 }
 
-async function applyDealCode(page: Page, gate: CardGate, deal: DealPayment, hints?: CheckoutHints): Promise<DealApplied> {
+/** What a button says: its text, value or aria-label. */
+const BUTTON_WORDS = (b: Element) => ((b as HTMLElement).innerText || (b as HTMLInputElement).value || b.getAttribute("aria-label") || "").trim();
+/** A button that applies a code says apply / redeem first — and is never the one that pays. */
+export const APPLY_WORDS_RE = /^(apply|redeem)\b/i;
+export const PAY_WORDS_RE = /\b(pay|submit|place|complete|continue|checkout|buy|order now|confirm)\b/i;
+
+async function applyDealCode(page: Page, gate: CardGate, lockedDomain: string | null | undefined, deal: DealPayment, hints: CheckoutHints | undefined, dealState: DealState): Promise<DealApplied> {
     const moved = (): DealApplied | null => {
         const m = gate.moved();
         return m && !m.ok ? { ok: false, blocked: true, reason: m.reason } : null;
     };
     const stop = moved();
     if (stop) return stop;
+    // The card may follow the store to a hosted payment page; the store's discount code may
+    // not (lib/domain-lock, checkDealCodePage). Asked here, and again at the moment of typing.
+    const onStore = (): DealApplied | null => {
+        const here = checkDealCodePage(page.url(), lockedDomain);
+        return here.ok ? null : { ok: false, reason: here.reason };
+    };
+    const away = deal.code === null ? null : onStore();
+    if (away) return away;
     const max = deal.maxTotal;
     const within = (n: number) => n <= max + 0.005;
     const usd = (n: number) => "$" + n.toFixed(2);
@@ -618,14 +672,28 @@ async function applyDealCode(page: Page, gate: CardGate, deal: DealPayment, hint
                     "pass a pre_steps selector that opens it and a discount_selector hint, then try again.",
             };
         }
+        const gone = moved() ?? onStore();
+        if (gone) return gone;
         try {
+            // From here on the code has been at the page: whatever happens next, the caller
+            // has a code to take back if no payment follows (fillCheckoutForm).
+            dealState.codeEntered = true;
             await field.fill(deal.code);
             // The button that applies the code: the hinted one; else an "Apply" / "Redeem" button
             // sitting with the field (many checkouts keep it disabled until text is typed, hence
-            // the short wait); else Enter in the field. Only a button whose own words say
+            // the short wait); else Enter in the field. Only a button whose OWN WORDS say
             // apply / redeem is ever clicked here — never a Pay / Submit / Continue button.
+            // The hinted button is held to exactly that rule: a selector is a place to look,
+            // not permission to click whatever is there (a hint that named the Pay button
+            // would otherwise submit the order before the total was checked).
+            const mayApply = async (b: ElementHandle | null): Promise<boolean> => {
+                if (!b) return false;
+                const says = await b.evaluate(BUTTON_WORDS).catch(() => "");
+                return APPLY_WORDS_RE.test(says) && !PAY_WORDS_RE.test(says);
+            };
             let applyBtn: ElementHandle | null = isPlainCss(hints?.discount_apply_selector)
                 ? await page.$(hints!.discount_apply_selector as string).catch(() => null) : null;
+            if (!(await mayApply(applyBtn))) applyBtn = null;
             if (!applyBtn) {
                 await page.waitForTimeout(150);
                 applyBtn = (await field.evaluateHandle((e) => {
@@ -640,6 +708,7 @@ async function applyDealCode(page: Page, gate: CardGate, deal: DealPayment, hint
                     }
                     return null;
                 }).catch(() => null))?.asElement() as ElementHandle | null ?? null;
+                if (!(await mayApply(applyBtn))) applyBtn = null;
             }
             if (applyBtn && (await applyBtn.ownerFrame().catch(() => null)) === page.mainFrame() && await applyBtn.isVisible().catch(() => false) && !gate.moved()) {
                 await applyBtn.click();
@@ -668,7 +737,11 @@ async function applyDealCode(page: Page, gate: CardGate, deal: DealPayment, hint
             last = nonUsd ? null : price.amount;
             if (last !== null && dropped(last) && within(last)) return { ok: true, total: last };
         }
-        const text = await readableText(page).catch(() => "");
+        // The code is cut out of the WHOLE page text first, and only then is a piece taken.
+        // (Cutting the piece first could slice through the code — "…ZZ-ABCD" at the edge of
+        // the window — and what is left of it no longer matches, so it would pass the last
+        // scrub in finish() and reach the agent.)
+        const text = hideDealCode(await readableText(page).catch(() => ""), deal.code);
         const refused = CODE_REFUSED_RE.exec(text);
         if (refused) {
             return {
@@ -696,6 +769,53 @@ async function applyDealCode(page: Page, gate: CardGate, deal: DealPayment, hint
         reason: `After the discount code the checkout total is ${usd(last)}, above the card amount ${usd(max)}. ` +
             "The card was NOT typed and nothing was charged. The cart may differ from the deal order (items, quantity, shipping), or the price changed.",
     };
+}
+
+// ============================================================
+// DEAL CODE — taking it back off the checkout after an attempt that did not pay.
+//
+// Best effort, and only ever called when no order can exist (see settleDealCode in
+// fillCheckoutForm). The page is the store's own (same rule as typing the code). The one
+// thing clicked is a control whose own words say remove / delete / clear AND that is about
+// the discount — it names the code, says "discount / coupon / promo / code", or is the bare
+// "Remove" button sitting in the small element that shows the code. Never a control about
+// items, the cart, an address or paying. Nothing here can change the result of the attempt:
+// every failure is swallowed, and the server deletes the code at the shop regardless.
+// ============================================================
+const DEAL_REMOVE_TIMEOUT_MS = 4_000;
+
+async function removeDealCodeFromPage(page: Page, lockedDomain: string | null | undefined, code: string): Promise<boolean> {
+    try {
+        if (page.isClosed() || !checkDealCodePage(page.url(), lockedDomain).ok) return false;
+        const control = (await page.evaluateHandle((theCode: string) => {
+            const flat = (t: string) => t.replace(/[\s-]/g, "").toUpperCase();
+            const want = flat(theCode);
+            // Its visible text, its value, its aria-label, its title — each on its own: an icon
+            // button reads "×" on the page and "Remove discount" to a screen reader.
+            const names = (b: Element) => [(b as HTMLElement).innerText, (b as HTMLInputElement).value, b.getAttribute("aria-label"), b.getAttribute("title")]
+                .map((v) => (v || "").trim()).filter(Boolean);
+            for (const b of Array.from(document.querySelectorAll('button, [role="button"], input[type="button"], a'))) {
+                const said = names(b);
+                if (!said.some((w) => /^(remove|delete|clear)\b/i.test(w))) continue;
+                const t = said.join(" ");
+                if (/\b(pay|submit|place|complete|continue|checkout|buy|item|product|cart|address|card|account)\b/i.test(t)) continue;
+                if (flat(t).includes(want) || /discount|coupon|promo|voucher|\bcode\b/i.test(t)) return b;
+                // A bare "Remove" / "×" button: only when its small container is the one showing the code.
+                const box = b.parentElement;
+                const around = box ? flat(box.textContent || "") : "";
+                if (around.length <= 120 && around.includes(want)) return b;
+            }
+            return null;
+        }, code)).asElement() as ElementHandle | null;
+        if (!control) return false;
+        if ((await control.ownerFrame().catch(() => null)) !== page.mainFrame()) return false;
+        if (!(await control.isVisible().catch(() => false))) return false;
+        await control.click({ timeout: 1_500 });
+        await page.waitForTimeout(300);   // let the checkout take the removal in before the browser closes
+        return true;
+    } catch {
+        return false;   // never quote the error: a Playwright message can carry page text
+    }
 }
 
 /** Internal implementation — called by fillCheckoutForm inside a timeout wrapper */
@@ -764,7 +884,7 @@ async function _fillCheckoutFormInner(
         // page and the total is within the card amount" stops here: no card field is touched.
         // ============================================================
         if (deal) {
-            const applied = await applyDealCode(page, gate, deal, hints);
+            const applied = await applyDealCode(page, gate, cardData.merchant_domain, deal, hints, dealState);
             if (!applied.ok) {
                 return {
                     success: false,
@@ -840,7 +960,7 @@ async function _fillCheckoutFormInner(
                 if (isPlainCss(hints.submit_selector)) {
                     const btn = await page.$(hints.submit_selector).catch(() => null);
                     if (btn) {
-                        const c = await clickIfStillLocked(gate, btn);
+                        const c = await clickIfStillLocked(gate, btn, dealState);
                         if (typeof c === 'object') return { success: false, status: 'blocked', message: c.ok ? '' : c.reason };
                         clicked = c === 'clicked';
                     }
@@ -1037,7 +1157,7 @@ async function _fillCheckoutFormInner(
         for (const selector of payButtonSelectors) {
             const btn = await page.$(selector).catch(() => null);
             if (!btn) continue;
-            const c = await clickIfStillLocked(gate, btn);
+            const c = await clickIfStillLocked(gate, btn, dealState);
             if (typeof c === 'object') return { success: false, status: 'blocked', message: c.ok ? '' : c.reason };
             if (c === 'clicked') { clicked = true; break; }
         }

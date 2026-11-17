@@ -28,6 +28,7 @@ const getDepositAddressesRemote = activeBackend.getDepositAddressesRemote;
 const getTokenPurposeRemote = activeBackend.getTokenPurposeRemote;
 const searchDealsRemote = activeBackend.searchDealsRemote;
 const getDealCodeRemote = activeBackend.getDealCodeRemote;
+const releaseDealCodeRemote = activeBackend.releaseDealCodeRemote;
 
 console.error(`[Z-ZERO MCP] 🚀 Base + USDC (gasless)`);
 // ────────────────────────────────────────────────────────────────────────────
@@ -42,6 +43,7 @@ import { setPassportKey, getPassportKey, persistPassportKey, ensureKeyReady, key
 import { assertSafeCheckoutUrl } from "./lib/url-guard.js";
 import { resolveApiBaseUrl } from "./lib/api-base.js";
 import { checkCheckoutUrl } from "./lib/domain-lock.js";
+import { withTimeout } from "./lib/with-timeout.js";
 import { buildDealSearchPath, formatDealSearchResult, variantFromProductUrl, DEAL_QUERY_MAX, DEAL_URL_MAX, DEAL_LIMIT_MAX } from "./lib/deal-search.js";
 import {
     TAXONOMY_VERSION,
@@ -54,6 +56,9 @@ import {
 } from "./failure_taxonomy.js";
 
 /** Masked, non-reconstructable hint for a secret key (for debug output only). */
+/** How long a failed deal attempt waits for the server to delete the order's code at the shop. */
+const DEAL_RELEASE_TIMEOUT_MS = 12_000;
+
 /**
  * The deal figures the purpose route attached to a token, shape-checked and renamed for the
  * agent. undefined for a card that is not a deal order.
@@ -866,6 +871,26 @@ server.registerTool(
             const purpose = await getTokenPurposeRemote(token);
             if (purpose?.error === "AUTH_REQUIRED") return authRequiredResult(purpose.message);
 
+            // The server could not tell whether this card is for a deal order. That is not a
+            // dead token: nothing is wrong with the card, and guessing "no deal" would have the
+            // agent hold the undiscounted page total against the card amount. Ask again.
+            if (purpose?.error === "DEAL_UNAVAILABLE" || (purpose?.error && purpose?.status === 503)) {
+                return {
+                    content: [{
+                        type: "text" as const,
+                        text: JSON.stringify({
+                            success: false,
+                            status: "purpose_unavailable",
+                            nothing_charged: true,
+                            token_status: "ACTIVE",
+                            message: "The server could not read what this card was issued for just now. The token is untouched.",
+                            next: "Call execute_payment again (without `recheck`) in a few seconds. Do not cancel the token because of this.",
+                        }, null, 2),
+                    }],
+                    isError: true,
+                };
+            }
+
             // A dead token should say so HERE, not send the agent off to look at a
             // page and come back for a second call that was always going to fail.
             if (purpose?.error) {
@@ -1071,8 +1096,18 @@ server.registerTool(
         }
 
         // Step 2: Use Playwright to inject card into checkout form (with optional agent hints)
-        const result = await fillCheckoutForm(checkout_url, cardData, undefined, hints as CheckoutHints | undefined, dealPay);
+        const { deal_code_next: dealCodeNext, ...result } = await fillCheckoutForm(checkout_url, cardData, undefined, hints as CheckoutHints | undefined, dealPay);
         dealPay = undefined; // the code has done its one job
+
+        // DEAL ORDER, not confirmed, and no order can exist at the shop (nothing was submitted,
+        // or the shop declined): the code is deleted at the shop NOW rather than left usable
+        // until it expires. The bridge already took it off the checkout page where it could.
+        // When Pay was pressed and the outcome is unknown the bridge says 'hold' and this is
+        // skipped on purpose — see settleDealCode in playwright_bridge. Best effort: bounded,
+        // and it can neither fail nor change the result below. The next attempt gets a new code.
+        if (dealCodeNext === 'release') {
+            await withTimeout(releaseDealCodeRemote(token), DEAL_RELEASE_TIMEOUT_MS, 'releaseDealCode').catch(() => false);
+        }
 
         // Step 3: Burn the token ONLY on a CONFIRMED payment (result.success === status 'confirmed').
         // Every other outcome (declined / unconfirmed / not_submitted / no_fields / error) leaves the

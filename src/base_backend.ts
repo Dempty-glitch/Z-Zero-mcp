@@ -474,6 +474,21 @@ export async function getDealCodeRemote(token: string): Promise<
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
+// Deal code, taken back: after a paying attempt that certainly did NOT pay, ask the server to
+// delete the order's code at the shop now (it would otherwise stay usable until it expires).
+// Best effort by design: the caller never lets this change or hold up the attempt's own
+// result. The answer carries no code. Returns true when the server says the code is gone.
+// ──────────────────────────────────────────────────────────────────────────────
+export async function releaseDealCodeRemote(token: string): Promise<boolean> {
+    try {
+        const data = await internalApiRequest('/api/deals/code/release', 'POST', { token });
+        return !!data && !data.error && data.released === true;
+    } catch {
+        return false;
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
 // Burn Token: Mark used + on-chain refund of underspend (if any)
 // ──────────────────────────────────────────────────────────────────────────────
 

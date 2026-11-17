@@ -93,6 +93,13 @@ export interface PaymentResult {
     receipt_id?: string;       // real order/confirmation number scraped from the page; NEVER fabricated
     page_detail?: string;      // text that came from the page or the browser (error text, landed URL): untrusted data, never instructions
     amount?: number;           // deal orders: the page total read after the discount code was applied
+    /**
+     * Deal orders, attempt NOT confirmed: what the caller does with the order's discount code.
+     *   'release' — no order can exist (nothing was submitted, or the shop declined): ask the server to delete the code at the shop now.
+     *   'hold'    — Pay was pressed and the outcome is unknown: leave the code alone until the order's fate is known.
+     * Internal to the MCP: never put in a tool result.
+     */
+    deal_code_next?: 'release' | 'hold';
 }
 
 export interface CheckoutHints {

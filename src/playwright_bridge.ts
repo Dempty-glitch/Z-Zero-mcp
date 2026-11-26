@@ -938,12 +938,13 @@ async function _fillCheckoutFormInner(
         // by its card host; the default search below does not look inside frames and answered
         // no_fields on the first real deal order (26/11/2026). Selectors the agent did pass
         // are kept — the preset only fills what is missing.
+        let cardFieldsFrom = 'agent hints';
         if (!(hints && (hints.card_selector || hints.exp_selector || hints.cvv_selector))) {
             await page.waitForLoadState("load", { timeout: 10_000 }).catch(() => {});
             const shopifyCardFrames = page.frames().some((f) =>
                 f !== page.mainFrame() && /^card-fields-number/.test(f.name()) &&
                 isTrustedCardFrame(f.url(), cardData.merchant_domain));
-            if (shopifyCardFrames) hints = { ...SHOPIFY_CARD_PRESET, ...(hints ?? {}) };
+            if (shopifyCardFrames) { hints = { ...SHOPIFY_CARD_PRESET, ...(hints ?? {}) }; cardFieldsFrom = "Z-ZERO's Shopify preset"; }
         }
 
         if (hints && (hints.card_selector || hints.exp_selector || hints.cvv_selector)) {
@@ -1005,7 +1006,7 @@ async function _fillCheckoutFormInner(
 
             if (cardNumberFilled) {
                 filledFields += hintFilled;
-                const modeNote = `${filledFields} fields injected via agent hints${hints.iframe_selector ? ' (iframe mode)' : ''}.`;
+                const modeNote = `${filledFields} fields injected via ${cardFieldsFrom}${hints.iframe_selector ? ' (iframe mode)' : ''}.`;
 
                 // Must actually submit to have any chance of a real payment.
                 let clicked = false;

@@ -2048,9 +2048,22 @@ Tools: \`get_merchant_hints\`, \`request_payment_token\`, \`execute_payment\`, \
 
 ⚠️ **Resumable URL required.** \`execute_payment\` opens its OWN fresh, cookieless browser at \`checkout_url\` —
 your own browsing session does NOT carry over. So \`checkout_url\` must reload the cart + final total + card
-fields on its own (e.g. a Shopify \`/checkouts/c/<token>\` or Etsy checkout-token URL). If it instead needs
+fields on its own (e.g. an Etsy checkout-token URL). If it instead needs
 your logged-in session/cookies, the cold browser lands on an empty cart and you'll get \`no_fields\` — in that
 case finish the purchase in your own browser, or use a merchant whose checkout URL is self-resumable.
+
+**Shopify stores (seen on a live store, 11/2026):**
+- The link that reopens cold is the one behind the cart's **Checkout** button — copy its \`href\`
+  (\`/cart/c/<id>?key=…\`). The address-bar URL of the checkout page (\`/checkouts/cn/…\`) and a
+  hand-built \`/cart/<variant>:<qty>\` link open an EMPTY page in a fresh browser.
+- \`execute_payment\` types the card and nothing else — not the delivery address. Put the address in
+  the link so the cold page already has shipping and the final total: append
+  \`checkout[email]\`, \`checkout[shipping_address][first_name]\`, \`[last_name]\`, \`[address1]\`,
+  \`[city]\`, \`[province]\`, \`[zip]\`, \`[country]\` (URL-encoded) to the Checkout link. Use only the
+  address the user gave you for this order; open the finished link yourself once and read the
+  total from THAT page before asking for the card.
+- Card fields: Z-ZERO finds Shopify's card frames on its own — you do not need to pass selectors.
+  Pass \`hints\` only if \`get_merchant_hints\` returns selectors for this exact store.
 
 ### Platform detection
 | Platform | Signal |

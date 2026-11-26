@@ -348,6 +348,12 @@ function isPlainCss(selector: string | undefined): selector is string {
 // ============================================================
 const CONFIRM_WAIT_MS = 12_000;   // total budget to watch for an outcome (well within the 60s hard cap)
 const CONFIRM_POLL_MS = 750;
+/** Where a Shopify checkout keeps its card fields (seen on a live store, 26/11/2026). */
+const SHOPIFY_CARD_PRESET: CheckoutHints = {
+    iframe_selector: "card-fields", card_selector: "#number", exp_selector: "#expiry",
+    cvv_selector: "#verification_value", name_selector: "#name", submit_selector: "#checkout-pay-button",
+};
+const RECEIPT_WAIT_MS = 6_000;   // after a confirmation is seen: how long to wait for the order number to be drawn
 
 // URL of a post-payment page (we additionally require the URL to have moved off the checkout page)
 const SUCCESS_URL_RE = /thank[_-]?you|order[-_]?(?:received|confirmation|confirmed|complete|placed)|\/orders?\/|\/receipts?\/|payment[_-]?success|checkout\/success|confirmation/i;
@@ -448,7 +454,20 @@ async function detectPaymentOutcome(
             // The first candidate that looks like an order NUMBER (it holds a digit). The pattern
             // alone also matches plain words after "order" — "Order summary", "Order discount" —
             // and the first of those used to be returned as the receipt id.
-            const receipt = Array.from(bodyText.matchAll(new RegExp(RECEIPT_RE.source, "gi"))).map((m) => m[1]).find((id) => /\d/.test(id));
+            const readReceipt = (text: string) =>
+                Array.from(text.matchAll(new RegExp(RECEIPT_RE.source, "gi"))).map((m) => m[1]).find((id) => /\d/.test(id));
+            let receipt = readReceipt(bodyText);
+            // The payment IS confirmed here; only the order number may still be missing. A
+            // thank-you page is often recognised by its URL before its text is drawn (Shopify:
+            // the URL moves to …/thank-you first, "Confirmation #A2J0GRR5J" appears a moment
+            // later) — the first real deal order came back with no number for that reason
+            // (26/11/2026). Give the number a short moment; with or without it, the answer
+            // stays 'confirmed'.
+            const receiptDeadline = Date.now() + RECEIPT_WAIT_MS;
+            while (!receipt && Date.now() < receiptDeadline) {
+                await page.waitForTimeout(CONFIRM_POLL_MS).catch(() => {});
+                receipt = readReceipt(await readableText(page).catch(() => ''));
+            }
             return { kind: 'confirmed', receipt_id: receipt };
         }
 
@@ -913,15 +932,30 @@ async function _fillCheckoutFormInner(
         // Name on card is always searched on the main page (outside iframe).
         // Falls through to Strategy 1 if the card number could not be placed.
         // ============================================================
+        // A Shopify checkout is recognised from the page itself, so an agent that passes no
+        // card selectors still gets its card fields found. Shopify keeps every card field in
+        // its own frame (card-fields-number-…, -expiry-…, -verification_value-…, -name-…) served
+        // by its card host; the default search below does not look inside frames and answered
+        // no_fields on the first real deal order (26/11/2026). Selectors the agent did pass
+        // are kept — the preset only fills what is missing.
+        if (!(hints && (hints.card_selector || hints.exp_selector || hints.cvv_selector))) {
+            await page.waitForLoadState("load", { timeout: 10_000 }).catch(() => {});
+            const shopifyCardFrames = page.frames().some((f) =>
+                f !== page.mainFrame() && /^card-fields-number/.test(f.name()) &&
+                isTrustedCardFrame(f.url(), cardData.merchant_domain));
+            if (shopifyCardFrames) hints = { ...SHOPIFY_CARD_PRESET, ...(hints ?? {}) };
+        }
+
         if (hints && (hints.card_selector || hints.exp_selector || hints.cvv_selector)) {
             let cardContexts: (Frame | Page)[] = [page];
-            if (hints.iframe_selector) {
+            const frameName = hints.iframe_selector;   // read once: closures below cannot rely on `hints` staying narrowed
+            if (frameName) {
                 // Card frames load after the page; until then they sit at about:blank
                 // and fail the origin check.
                 await page.waitForLoadState("load", { timeout: 10_000 }).catch(() => {});
                 cardContexts = page.frames().filter((f) =>
                     f !== page.mainFrame() &&
-                    f.name().includes(hints.iframe_selector as string) &&
+                    f.name().includes(frameName) &&
                     isTrustedCardFrame(f.url(), cardData.merchant_domain)
                 );
             }
@@ -937,8 +971,8 @@ async function _fillCheckoutFormInner(
                 number: /number/i, exp: /expir/i, cvv: /verification|security|cvv|cvc|csc/i, name: /name/i,
             };
             const frameRank = (ctx: Frame | Page, kind: FieldKind): number => {
-                if (!hints.iframe_selector || ctx === page) return 0;
-                const own = (ctx as Frame).name().split(hints.iframe_selector as string).join("");
+                if (!frameName || ctx === page) return 0;
+                const own = (ctx as Frame).name().split(frameName).join("");
                 return FRAME_FOR[kind].test(own) ? 1 : 0;
             };
             const fillHint = async (selector: string | undefined, value: string, kind: FieldKind, contexts: (Frame | Page)[]): Promise<boolean> => {

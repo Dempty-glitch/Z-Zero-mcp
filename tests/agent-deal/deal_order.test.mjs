@@ -118,11 +118,15 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
         </div>
         ${box}
         <p id="msg"></p>
-        <form id="f">
-          <input autocomplete="cc-number" name="cardnumber" type="text" />
+        <form id="f">${mode === "shopframes"
+          // A Shopify checkout: one frame per card field, EVERY frame holds all four inputs, only
+          // the one the frame is named after is live. No card input on the page itself.
+          ? ["number", "expiry", "verification_value", "name"].map((f) => `<iframe name="card-fields-${f}-x1y2" src="/deal-cardframe?f=${f}&tag=${tag}" width="300" height="40"></iframe>`).join("") +
+            '<button id="checkout-pay-button" type="submit">Pay now</button>'
+          : `<input autocomplete="cc-number" name="cardnumber" type="text" />
           <input autocomplete="cc-exp" name="exp-date" type="text" />
           <input autocomplete="cc-csc" name="cvc" type="text" />
-          <button type="submit">Pay</button>
+          <button type="submit">Pay</button>`}
         </form>
         <div id="ok"></div>
         <script>
@@ -166,14 +170,23 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
         }
         document.getElementById("f").addEventListener("submit", (e) => {
             e.preventDefault();
-            zzRecord({ tag: "${tag}", cardnumber: e.target.cardnumber.value, charged: total, typed }).then(() => {
+            const cardnumber = MODE === "shopframes" ? frames["card-fields-number-x1y2"].document.getElementById("number").value : e.target.cardnumber.value;
+            zzRecord({ tag: "${tag}", cardnumber, charged: total, typed }).then(() => {
                 if (MODE === "silent") return;
+                // "latenumber": like a Shopify thank-you page — the URL moves first, the number is drawn later.
+                if (MODE === "latenumber") { location.href = "/deal-thank-you"; return; }
                 document.getElementById("ok").innerText = MODE === "declined" ? "Your card was declined. Try a different card."
                     : "Thank you for your order! Order number: " + (MODE === "echo" ? typed : "ORD-7001");
             });
         });
         </script>`);
 });
+z.sites.page("/deal-cardframe", ({ res, q, html, RECORDER }) => html(res, `${RECORDER}
+    ${["number", "expiry", "verification_value", "name"].map((id) => `<input id="${id}" type="text" style="width:60px"
+        oninput="zzRecord({ tag: '${q("tag")}_frame', frame: '${q("f")}', field: '${id}', live: ${id === q("f")}, len: this.value.length })" />`).join("")}`));
+z.sites.page("/deal-thank-you", ({ res, html }) => html(res, `
+    <h1>Thank you, Test!</h1><p>Your order is confirmed</p><div id="n"></div><h2>Order summary</h2>
+    <script>setTimeout(() => { document.getElementById("n").innerText = "Confirmation #A2J0GRR5J"; }, 2000);</script>`));
 z.sites.page("/deal-hosted", ({ res }) => {
     res.writeHead(302, { Location: "https://checkout.stripe.com/deal-checkout?mode=ok&tag=hosted" });
     res.end();
@@ -264,6 +277,28 @@ test("first call (no recheck): nothing is charged, no code is fetched, and the a
 });
 
 // ─── execute_payment: paying ─────────────────────────────────────────────────
+test("order number drawn AFTER the thank-you URL (Shopify 'Confirmation #…'): still read, and sent with the record call", async () => {
+    z.api.reset(); z.sites.reset();
+    const token = dealToken();
+    const r = await pay(token, "latenumber", { tag: "late" });
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+    assert.equal(r.parsed.receipt_id, "A2J0GRR5J");
+    assert.deepEqual(z.api.callsTo("/api/tokens/burn").map((c) => [c.body.success, c.body.receipt_id]), [[true, "A2J0GRR5J"]]);
+});
+
+test("Shopify-shaped card frames, NO hints from the agent: each value goes into the frame named for it, and the order is paid", async () => {
+    z.api.reset(); z.sites.reset();
+    const token = dealToken();
+    const r = await pay(token, "shopframes", { tag: "sf" });
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+    const typedIn = z.sites.records.filter((x) => x.tag === "sf_frame");
+    assert.ok(typedIn.length >= 3, "the card fields were typed inside the frames");
+    assert.deepEqual(typedIn.filter((x) => !x.live), [], "nothing was typed into a dead copy of a field");
+    assert.deepEqual([...new Set(typedIn.map((x) => x.frame))].sort().slice(0, 3), ["expiry", "name", "number"]);
+    assert.ok(z.sites.find((x) => x.tag === "sf").cardnumber, "the live number field held the card when Pay was pressed");
+    assert.equal(hasPan(r.text), false);
+});
+
 test("#1 deal order paid: the code is typed BEFORE the card, the total comes down to the card amount, then the card is typed; the code is in no result", async () => {
     z.api.reset(); z.sites.reset();
     const token = dealToken();

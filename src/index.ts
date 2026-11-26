@@ -19,6 +19,7 @@ import * as activeBackend from "./base_backend.js";
 const issueTokenRemote = activeBackend.issueTokenRemote;
 const resolveTokenRemote = activeBackend.resolveTokenRemote;
 const burnTokenRemote = activeBackend.burnTokenRemote;
+const recordPaymentRemote = activeBackend.recordPaymentRemote;
 const cancelTokenRemote = activeBackend.cancelTokenRemote;
 const refundUnderspendRemote = activeBackend.refundUnderspendRemote;
 const postReceiptRemote = activeBackend.postReceiptRemote;
@@ -1162,9 +1163,12 @@ server.registerTool(
             };
         }
 
-        // Past the gate above, so status === 'confirmed'. Burn, passing the REAL
-        // receipt id if one was scraped.
-        await burnTokenRemote(token, result.receipt_id);
+        // Past the gate above, so status === 'confirmed': the shop has been paid. Tell the server,
+        // passing the REAL receipt id if one was scraped — and keep its answer. The card is
+        // single-use and already spent at the issuer whatever happens next; what this call
+        // decides is whether OUR book knows (token used, deal order confirmed, shop debt
+        // written). If it does not, the agent is told exactly that below, not "burned".
+        const recorded = await recordPaymentRemote(token, result.receipt_id);
 
         // Deal order: what was charged is the total the bridge read AFTER the code went on —
         // not `actual_amount`, which is the page total the agent saw before the discount.
@@ -1201,7 +1205,16 @@ server.registerTool(
                             message: redactCardData(result.message),
                             // Order number as read off the page: page data, already card-scrubbed.
                             receipt_id: result.receipt_id || null,
-                            token_status: "BURNED",
+                            token_status: recorded.recorded ? "BURNED" : "PAID_BUT_NOT_RECORDED",
+                            ...(recorded.recorded ? {} : {
+                                not_recorded: {
+                                    what: "The shop CONFIRMED this payment and the card has been charged, but Z-ZERO's server did not record it after " +
+                                        recorded.attempts + " attempts.",
+                                    server_said: [recorded.status ?? "no answer", recorded.error ?? ""].join(" ").trim(),
+                                    do: "Tell your owner now, with the order id and this message. The order at the shop is real.",
+                                    do_not: "Do NOT pay again, and do NOT call cancel_payment_token for this token: the money is with the shop, not on hold.",
+                                },
+                            }),
                             ...(cardData.deal ? {
                                 deal: {
                                     order_id: cardData.deal.order_id,
@@ -1220,7 +1233,9 @@ server.registerTool(
                                     note: "Cryptographically signed proof of this purchase. Share verify_url with the user — anyone can check it.",
                                 },
                             } : {}),
-                            note: "Token has been permanently invalidated after this confirmed transaction.",
+                            note: recorded.recorded
+                                ? "Token has been permanently invalidated after this confirmed transaction."
+                                : "Payment confirmed by the shop; the single-use card is spent. Z-ZERO's own record of it is missing — see not_recorded.",
                         },
                         null,
                         2

@@ -493,12 +493,48 @@ export async function releaseDealCodeRemote(token: string): Promise<boolean> {
 // ──────────────────────────────────────────────────────────────────────────────
 
 export async function burnTokenRemote(token: string, receipt_id?: string): Promise<boolean> {
-    const data = await internalApiRequest('/api/tokens/burn', 'POST', {
-        token,
-        receipt_id,
-        success: true,
-    });
-    return !!data && !data.error;
+    return (await recordPaymentRemote(token, receipt_id)).recorded;
+}
+
+/** What became of telling the server "this payment was confirmed". */
+export interface PaymentRecord {
+    recorded: boolean;
+    attempts: number;
+    /** Why not, when it was not: the server's error word and HTTP status (no page text, no card data). */
+    error?: string;
+    status?: number;
+}
+
+const RECORD_ATTEMPTS = 3;
+const RECORD_PAUSE_MS = [800, 2500];
+
+/**
+ * Tell the server a payment was CONFIRMED by the shop, and find out whether it took.
+ *
+ * The shop has been paid by the time this runs; what is at stake is only our own book — the
+ * token marked used, a deal order confirmed, the shop's debt written down. Until 26/11/2026
+ * the answer was thrown away: the server refused every such call (404) and the tool still told
+ * the agent "token burned". So the answer is read, a failure that may pass (no answer, 5xx) is
+ * tried again, and the caller is told the truth.
+ *
+ * A 4xx is not retried: the server understood and said no. One exception — "not found" on a
+ * SECOND or later attempt can only mean an earlier attempt got through and its answer was
+ * lost: the token is no longer ACTIVE because we used it. That counts as recorded.
+ */
+export async function recordPaymentRemote(token: string, receipt_id?: string, opts: { pauseMs?: number[] } = {}): Promise<PaymentRecord> {
+    const pauses = opts.pauseMs ?? RECORD_PAUSE_MS;
+    let last: { error?: string; status?: number } = {};
+    for (let attempt = 1; attempt <= RECORD_ATTEMPTS; attempt++) {
+        const data = await internalApiRequest('/api/tokens/burn', 'POST', { token, receipt_id, success: true });
+        if (data && !data.error) return { recorded: true, attempts: attempt };
+        const status = typeof data?.status === "number" ? data.status : undefined;
+        last = { error: typeof data?.error === "string" ? data.error.slice(0, 80) : "NO_ANSWER", status };
+        if (status === 404 && attempt > 1) return { recorded: true, attempts: attempt };
+        const mayPass = status === undefined || status >= 500 || status === 429;
+        if (!mayPass || attempt === RECORD_ATTEMPTS) break;
+        await new Promise((done) => setTimeout(done, pauses[attempt - 1] ?? 2500));
+    }
+    return { recorded: false, attempts: RECORD_ATTEMPTS, ...last };
 }
 
 // ──────────────────────────────────────────────────────────────────────────────

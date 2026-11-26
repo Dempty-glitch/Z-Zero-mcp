@@ -783,3 +783,70 @@ test("one frame per card field, every input built into each frame: each value go
     assert.equal(z.sites.records.filter((x) => x.tag === "sf_pay").length, 1);
     assert.equal(hasPan(r.text), false);
 });
+
+// ─── the first real order (26/11/2026): "payment confirmed" must reach the server ─────
+// The shop was paid, the server answered 404 to the record call, and the tool said "BURNED".
+const burnCalls = () => z.api.callsTo("/api/tokens/burn");
+const withBurn = async (answers, run) => {
+    let n = 0;
+    z.api.route("POST /api/tokens/burn", ({ body }) => {
+        const a = answers[Math.min(n++, answers.length - 1)];
+        if (a[0] === 200) { const t = z.api.state.tokens.get(body.token); if (t) t.status = "USED"; }
+        return a;
+    });
+    try { return await run(); } finally { z.api.state.routes.delete("POST /api/tokens/burn"); }
+};
+
+test("the server refuses to record a confirmed payment: the agent is told PAID_BUT_NOT_RECORDED — never 'BURNED'", async () => {
+    z.api.reset(); z.sites.reset();
+    const token = dealToken();
+    const r = await withBurn([[404, { error: "Token not found or already used/cancelled" }]], () => pay(token, "ok", { tag: "norecord" }));
+    assert.equal(r.parsed.status, "confirmed", r.text);                  // the shop DID confirm
+    assert.equal(r.parsed.success, true);
+    assert.equal(r.parsed.token_status, "PAID_BUT_NOT_RECORDED");
+    assert.match(r.parsed.not_recorded.what, /shop CONFIRMED this payment/);
+    assert.match(r.parsed.not_recorded.server_said, /^404/);
+    assert.match(r.parsed.not_recorded.do_not, /Do NOT pay again/);
+    assert.match(r.parsed.not_recorded.do_not, /do NOT call cancel_payment_token/);
+    assert.doesNotMatch(r.text, /permanently invalidated|"BURNED"/);
+    assert.equal(burnCalls().length, 1, "a plain refusal is not hammered");
+    assert.equal(z.api.callsTo("/api/tokens/cancel").length, 0);
+    noCodeIn(r.text);
+});
+
+test("the server is briefly unable (503, 503) and then records it: tried again, and the result says BURNED", async () => {
+    z.api.reset(); z.sites.reset();
+    const token = dealToken();
+    const busy = [503, { error: "BURN_UNAVAILABLE", message: "The token could not be read.", retryable: true }];
+    const r = await withBurn([busy, busy, [200, { status: "BURNED", token_status: "USED" }]], () => pay(token, "ok", { tag: "retry" }));
+    assert.deepEqual([r.parsed.status, r.parsed.token_status], ["confirmed", "BURNED"], r.text);
+    assert.ok(!("not_recorded" in r.parsed));
+    assert.equal(burnCalls().length, 3);
+    assert.equal(z.api.state.tokens.get(token).status, "USED");
+});
+
+test("it stays unable for all three attempts: PAID_BUT_NOT_RECORDED, with what the server said", async () => {
+    z.api.reset(); z.sites.reset();
+    const busy = [503, { error: "BURN_UNAVAILABLE", message: "The token could not be read.", retryable: true }];
+    const r = await withBurn([busy], () => pay(dealToken(), "ok", { tag: "down" }));
+    assert.deepEqual([r.parsed.status, r.parsed.token_status], ["confirmed", "PAID_BUT_NOT_RECORDED"], r.text);
+    assert.match(r.parsed.not_recorded.what, /after 3 attempts/);
+    assert.match(r.parsed.not_recorded.server_said, /^503 BURN_UNAVAILABLE/);
+    assert.equal(burnCalls().length, 3);
+});
+
+test("an attempt got through but its answer was lost (503, then 'not found'): that is recorded, not a failure", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withBurn([[503, { error: "BURN_UNAVAILABLE" }], [404, { error: "Token not found or already used/cancelled" }]],
+        () => pay(dealToken(), "ok", { tag: "lost" }));
+    assert.deepEqual([r.parsed.status, r.parsed.token_status], ["confirmed", "BURNED"], r.text);
+    assert.equal(burnCalls().length, 2);
+});
+
+test("an ordinary payment that is recorded at once: one call, BURNED, nothing new in the answer", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(seedToken(z.api, { amount: 7, merchant: SHOP }), "ok", { tag: "plainburn" });
+    assert.deepEqual([r.parsed.status, r.parsed.token_status], ["confirmed", "BURNED"], r.text);
+    assert.ok(!("not_recorded" in r.parsed));
+    assert.equal(burnCalls().length, 1);
+});

@@ -739,3 +739,47 @@ test("every deal call tells the server which build is speaking: X-MCP-Version is
         for (const c of calls) assert.equal(c.mcpVersion, version, path);
     }
 });
+
+// ─── the first real order (Fenley, 26/11/2026): one frame per card field ─────
+// A hosted card form that gives each field its own frame but builds EVERY input into each
+// frame (what Shopify's checkout does). Only the input a frame is named after is live.
+z.sites.page("/sf-frame", ({ res, q, html, RECORDER }) => {
+    const mine = q("field");
+    return html(res, `${RECORDER}
+        <input id="number" name="number" autocomplete="cc-number" type="text" />
+        <input id="name" name="name" autocomplete="cc-name" type="text" />
+        <input id="expiry" name="expiry" autocomplete="cc-exp" type="text" />
+        <input id="verification_value" name="verification_value" autocomplete="cc-csc" type="text" />
+        <script>
+        const MINE = ${JSON.stringify(mine)};
+        for (const i of document.querySelectorAll("input")) i.addEventListener("input", () => zzRecord({ tag: "sf_" + MINE, field: i.id, live: i.id === MINE, value: i.value }));
+        </script>`);
+});
+z.sites.page("/sf-checkout", ({ res, html, RECORDER }) => html(res, `${RECORDER}
+    <h1>Checkout</h1>
+    <div role="row"><span>Total</span> <strong>$7.00</strong></div>
+    ${["number", "expiry", "verification_value", "name"].map((f) =>
+        `<iframe name="card-fields-${f}-abc123" src="https://checkout.pci.shopifyinc.com/sf-frame?field=${f}" width="300" height="50"></iframe>`).join("\n")}
+    <button id="checkout-pay-button" type="button" onclick="zzRecord({ tag: 'sf_pay' }).then(() => { document.getElementById('ok').innerText = 'Thank you for your order! Order number: ORD-8001'; })">Pay now</button>
+    <div id="ok"></div>`));
+
+test("one frame per card field, every input built into each frame: each value goes into the frame made for it — and the name is filled", async () => {
+    z.api.reset(); z.sites.reset();
+    const token = seedToken(z.api, { amount: 7, merchant: SHOP });
+    const r = await z.call("execute_payment", {
+        token, checkout_url: `https://${SHOP}/sf-checkout`, actual_amount: 7,
+        recheck: { page_shows: "total $7.00", decision: "go" },
+        hints: { iframe_selector: "card-fields", card_selector: "#number", exp_selector: "#expiry", cvv_selector: "#verification_value", name_selector: "#name", submit_selector: "#checkout-pay-button" },
+    });
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+    const typed = z.sites.records.filter((x) => x.tag?.startsWith("sf_") && x.tag !== "sf_pay");
+    const dead = typed.filter((x) => !x.live);
+    assert.deepEqual(dead.map((x) => `${x.tag}:${x.field}`), [], "a value was typed into a dead copy of a field in another frame");
+    const last = (tag) => typed.filter((x) => x.tag === tag).at(-1)?.value ?? null;
+    assert.match(last("sf_number").replace(/\s/g, ""), /^\d{15,16}$/);
+    assert.match(last("sf_expiry"), /^\d{2} \/ \d{2}$/);
+    assert.match(last("sf_verification_value"), /^\d{3,4}$/);
+    assert.ok(last("sf_name") && last("sf_name").length > 2, "the name on the card is filled in its own frame");
+    assert.equal(z.sites.records.filter((x) => x.tag === "sf_pay").length, 1);
+    assert.equal(hasPan(r.text), false);
+});

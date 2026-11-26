@@ -926,9 +926,25 @@ async function _fillCheckoutFormInner(
                 );
             }
 
+            // Which frame is FOR which field. A hosted card form can give every field its own
+            // frame and still build ALL the inputs into each of them (Shopify: the frames
+            // card-fields-number-…, -expiry-…, -verification_value-…, -name-… each hold #number,
+            // #expiry, #verification_value and #name; only the one the frame is named after is
+            // live). Taking the first frame that has the selector typed the expiry and the CVV
+            // into the dead copies inside the number frame. So the frame named for the field
+            // is tried first; the others keep their order behind it.
+            const FRAME_FOR: Record<FieldKind, RegExp> = {
+                number: /number/i, exp: /expir/i, cvv: /verification|security|cvv|cvc|csc/i, name: /name/i,
+            };
+            const frameRank = (ctx: Frame | Page, kind: FieldKind): number => {
+                if (!hints.iframe_selector || ctx === page) return 0;
+                const own = (ctx as Frame).name().split(hints.iframe_selector as string).join("");
+                return FRAME_FOR[kind].test(own) ? 1 : 0;
+            };
             const fillHint = async (selector: string | undefined, value: string, kind: FieldKind, contexts: (Frame | Page)[]): Promise<boolean> => {
                 if (!isPlainCss(selector)) return false;
-                for (const ctx of contexts) {
+                const inOrder = [...contexts].sort((a, b) => frameRank(b, kind) - frameRank(a, kind));
+                for (const ctx of inOrder) {
                     const el = await ctx.$(selector).catch(() => null);
                     if (el) return smartFill(gate, el, value, kind);
                 }
@@ -945,8 +961,10 @@ async function _fillCheckoutFormInner(
                 if (await fillHint(hints.exp_year_selector, cardData.exp_year, 'exp', cardContexts)) hintFilled++;
             }
             if (await fillHint(hints.cvv_selector, cardData.cvv, 'cvv', cardContexts)) hintFilled++;
-            // Name on card — ALWAYS on main page (outside iframe for Shopify/most platforms)
-            if (cardNumberFilled && await fillHint(hints.name_selector, cardData.name, 'name', [page])) hintFilled++;
+            // Name on card — in the card frames when the form keeps it there (Shopify does:
+            // its own frame, and the checkout will not pay without it), else on the main page.
+            if (cardNumberFilled && await fillHint(hints.name_selector, cardData.name, 'name',
+                hints.iframe_selector ? [...cardContexts, page] : [page])) hintFilled++;
 
             const stopped = stopIfMoved();
             if (stopped) return stopped;

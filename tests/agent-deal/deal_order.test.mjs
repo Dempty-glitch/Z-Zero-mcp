@@ -175,6 +175,12 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
                 if (MODE === "silent") return;
                 // "softdecline": the shop refuses the card in words that never say "declined" (Shopify's banner).
                 // "oddbanner": an error banner the bridge has no words for.
+                // "slowdecline": the shop says it is working for longer than the usual watch, THEN refuses.
+                if (MODE === "slowdecline") {
+                    document.getElementById("ok").innerHTML = '<div role="alert">Wait while we redirect you.</div>';
+                    setTimeout(() => { document.getElementById("ok").innerHTML = '<div role="alert">There was an issue processing your payment. Try again or use a different payment method.</div>'; }, 15000);
+                    return;
+                }
                 if (MODE === "softdecline" || MODE === "oddbanner") {
                     document.getElementById("ok").innerHTML = '<div role="alert">' + (MODE === "softdecline"
                         ? "There was an issue processing your payment. Try again or use a different payment method."
@@ -314,6 +320,13 @@ test("a refusal that never says 'declined' (Shopify's error banner) is read as d
     assert.match(r.text, /issue processing your payment/);
     assert.match(r.parsed.note, /still works until it expires/);
     assert.equal(z.api.callsTo("/api/tokens/burn").length, 0, "a declined payment records nothing as paid");
+});
+
+test("a shop that says 'wait while we redirect you' for 15s and THEN refuses is still read as declined", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(seedToken(z.api, { amount: 7, merchant: SHOP }), "slowdecline", { tag: "slow" });
+    assert.equal(r.parsed?.status, "declined", r.text);
+    assert.match(r.text, /issue processing your payment/);
 });
 
 test("an error banner the bridge has no words for stays 'unconfirmed', but its text is handed to the agent", async () => {

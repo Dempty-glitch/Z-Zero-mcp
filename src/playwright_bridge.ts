@@ -348,6 +348,12 @@ function isPlainCss(selector: string | undefined): selector is string {
 // ============================================================
 const CONFIRM_WAIT_MS = 12_000;   // total budget to watch for an outcome (well within the 60s hard cap)
 const CONFIRM_POLL_MS = 750;
+// A shop that says it is still working on the payment gets more time, up to this much in all.
+// Shopify shows "Wait while we redirect you." for longer than CONFIRM_WAIT_MS before it comes
+// back with a refusal (seen on a real LIMIT_EXCEEDED decline, 26/11/2026): leaving at 12s
+// reported a plain decline as 'unconfirmed'.
+const CONFIRM_WAIT_BUSY_MS = 30_000;
+const STILL_WORKING_RE = /wait while we redirect|processing (?:your )?(?:order|payment)|(?:please )?(?:wait|hold on)[^.]{0,40}(?:process|redirect|complet)|do(?:n(?:'|’)t| not) (?:refresh|close|leave)/i;
 /** Where a Shopify checkout keeps its card fields (seen on a live store, 26/11/2026). */
 const SHOPIFY_CARD_PRESET: CheckoutHints = {
     iframe_selector: "card-fields", card_selector: "#number", exp_selector: "#expiry",
@@ -453,7 +459,8 @@ async function detectPaymentOutcome(
         try { const u = new URL(checkoutUrl); return u.origin + u.pathname; } catch { return checkoutUrl.split('?')[0]; }
     })();
 
-    const deadline = Date.now() + CONFIRM_WAIT_MS;
+    const started = Date.now();
+    let deadline = started + CONFIRM_WAIT_MS;
     while (Date.now() < deadline) {
         let currentUrl = '';
         let bodyText = '';
@@ -499,6 +506,10 @@ async function detectPaymentOutcome(
             return { kind: 'confirmed', receipt_id: receipt };
         }
 
+        // Still working, says the page → keep watching (bounded).
+        if (STILL_WORKING_RE.test(alerts) || STILL_WORKING_RE.test(bodyText.slice(0, 4000))) {
+            deadline = Math.max(deadline, Math.min(started + CONFIRM_WAIT_BUSY_MS, Date.now() + 2 * CONFIRM_POLL_MS + 1));
+        }
         await page.waitForTimeout(CONFIRM_POLL_MS).catch(() => {});
     }
 
@@ -973,9 +984,21 @@ async function _fillCheckoutFormInner(
         let cardFieldsFrom = 'agent hints';
         if (!(hints && (hints.card_selector || hints.exp_selector || hints.cvv_selector))) {
             await page.waitForLoadState("load", { timeout: 10_000 }).catch(() => {});
-            const shopifyCardFrames = page.frames().some((f) =>
+            const hasShopifyCardFrames = () => page.frames().some((f) =>
                 f !== page.mainFrame() && /^card-fields-number/.test(f.name()) &&
                 isTrustedCardFrame(f.url(), cardData.merchant_domain));
+            // The frames are attached after 'load' and sit at about:blank until their own page
+            // arrives; one look right after 'load' missed them on a slow checkout (a real run
+            // answered no_fields, the next one on the same link found them). On a page that is
+            // building them, give them a few seconds.
+            let shopifyCardFrames = hasShopifyCardFrames();
+            if (!shopifyCardFrames && (/\/checkouts\//.test(page.url()) || await page.$('iframe[name^="card-fields"], [id*="card-fields" i]').catch(() => null))) {
+                const until = Date.now() + 8_000;
+                while (!shopifyCardFrames && Date.now() < until) {
+                    await page.waitForTimeout(400).catch(() => {});
+                    shopifyCardFrames = hasShopifyCardFrames();
+                }
+            }
             if (shopifyCardFrames) { hints = { ...SHOPIFY_CARD_PRESET, ...(hints ?? {}) }; cardFieldsFrom = "Z-ZERO's Shopify preset"; }
         }
 

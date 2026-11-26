@@ -364,6 +364,33 @@ const DECLINE_TEXT_RE = /(?:card|payment|transaction) (?:was )?declined|payment 
 // Real order/confirmation number to use as receipt_id (only when confirmed)
 const RECEIPT_RE = /(?:order|confirmation|receipt)\s*(?:number|no\.?|#)?[:\s#]*([A-Z0-9][A-Z0-9-]{3,})/i;
 
+// What a checkout says in its ERROR BANNER when the card did not go through, in words that
+// do not name a "decline" (Shopify: "There was an issue processing your payment. Try again or
+// use a different payment method."). Read ONLY from alert elements, never from the whole page:
+// "use a different payment method" as ordinary page text means nothing. The first real issuer
+// decline (26/11/2026, LIMIT_EXCEEDED) came back as 'unconfirmed' because of this gap.
+const ALERT_DECLINE_RE = /(?:issue|problem|error|trouble) (?:processing|with) (?:your |the )?(?:payment|card|order)|payment (?:can(?:'|’)?t|cannot|couldn(?:'|’)?t|could not) be (?:processed|completed|verified)|(?:payment|card) details (?:couldn(?:'|’)?t|could not|can(?:'|’)?t|cannot) be verified|(?:try again or )?use a(?:nother| different) (?:payment method|card)|(?:card|payment)(?: was| has been)? (?:not authori[sz]ed|refused|rejected)|do(?:es)? not honou?r|exceed(?:s|ed)? (?:the |your )?(?:card )?(?:limit|balance)/i;
+
+/**
+ * What the page's own error banners say right now: text of visible alert elements, joined and
+ * cut short. Page text — untrusted data for whoever reads it, and scrubbed of card values and
+ * deal codes before it leaves the bridge (finish()).
+ */
+async function readPageAlerts(page: Page): Promise<string> {
+    return page.evaluate(() => {
+        const seen = new Set<string>();
+        for (const el of Array.from(document.querySelectorAll('[role="alert"], [aria-live="assertive"], [role="status"][aria-live], [class*="error" i][class*="banner" i], [class*="notice" i][class*="error" i]'))) {
+            const r = el.getBoundingClientRect();
+            const st = getComputedStyle(el);
+            if (r.width < 1 || r.height < 1 || st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") < 0.1) continue;
+            const t = ((el as HTMLElement).innerText || "").replace(/\s+/g, " ").trim();
+            if (t.length >= 8) seen.add(t.slice(0, 200));
+            if (seen.size >= 3) break;
+        }
+        return Array.from(seen).join(" | ").slice(0, 300);
+    }).catch(() => "");
+}
+
 type OutcomeKind = 'confirmed' | 'declined' | 'unconfirmed';
 
 /**
@@ -421,7 +448,7 @@ async function readableText(page: Page): Promise<string> {
 async function detectPaymentOutcome(
     page: Page,
     checkoutUrl: string
-): Promise<{ kind: OutcomeKind; receipt_id?: string }> {
+): Promise<{ kind: OutcomeKind; receipt_id?: string; page_said?: string }> {
     const checkoutPath = (() => {
         try { const u = new URL(checkoutUrl); return u.origin + u.pathname; } catch { return checkoutUrl.split('?')[0]; }
     })();
@@ -440,8 +467,9 @@ async function detectPaymentOutcome(
         }
 
         // Decline is a definitive negative — check first.
-        if (DECLINE_TEXT_RE.test(bodyText)) {
-            return { kind: 'declined' };
+        const alerts = await readPageAlerts(page);
+        if (DECLINE_TEXT_RE.test(bodyText) || ALERT_DECLINE_RE.test(alerts)) {
+            return { kind: 'declined', page_said: alerts || undefined };
         }
 
         const movedOff = (() => {
@@ -474,15 +502,17 @@ async function detectPaymentOutcome(
         await page.waitForTimeout(CONFIRM_POLL_MS).catch(() => {});
     }
 
-    // No clear signal within the window — safe default, caller will NOT burn.
-    return { kind: 'unconfirmed' };
+    // No clear signal within the window — safe default, caller will NOT burn. Whatever the
+    // page's error banner says goes back with it, so the agent can judge for itself.
+    return { kind: 'unconfirmed', page_said: (await readPageAlerts(page)) || undefined };
 }
 
 /** Map a detected outcome to the PaymentResult shape (receipt only ever real). */
 function outcomeToResult(
-    outcome: { kind: OutcomeKind; receipt_id?: string },
+    outcome: { kind: OutcomeKind; receipt_id?: string; page_said?: string },
     fieldNote: string
 ): PaymentResult {
+    const said = outcome.page_said ? { page_detail: `the page's error banner: ${outcome.page_said}` } : {};
     switch (outcome.kind) {
         case 'confirmed':
             return {
@@ -496,6 +526,7 @@ function outcomeToResult(
                 success: false,
                 status: 'declined',
                 message: `Payment was declined by the merchant. ${fieldNote}`,
+                ...said,
             };
         case 'unconfirmed':
         default:
@@ -505,6 +536,7 @@ function outcomeToResult(
                 message:
                     `Card details were submitted but no order confirmation was detected. ${fieldNote} ` +
                     `The token was NOT burned — verify whether the order went through before retrying (avoid double-charge).`,
+                ...said,
             };
     }
 }

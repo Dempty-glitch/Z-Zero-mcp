@@ -173,6 +173,14 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
             const cardnumber = MODE === "shopframes" ? frames["card-fields-number-x1y2"].document.getElementById("number").value : e.target.cardnumber.value;
             zzRecord({ tag: "${tag}", cardnumber, charged: total, typed }).then(() => {
                 if (MODE === "silent") return;
+                // "softdecline": the shop refuses the card in words that never say "declined" (Shopify's banner).
+                // "oddbanner": an error banner the bridge has no words for.
+                if (MODE === "softdecline" || MODE === "oddbanner") {
+                    document.getElementById("ok").innerHTML = '<div role="alert">' + (MODE === "softdecline"
+                        ? "There was an issue processing your payment. Try again or use a different payment method."
+                        : "Something unexpected happened (ref 7Q2). Please contact the store.") + "</div>";
+                    return;
+                }
                 // "latenumber": like a Shopify thank-you page — the URL moves first, the number is drawn later.
                 if (MODE === "latenumber") { location.href = "/deal-thank-you"; return; }
                 document.getElementById("ok").innerText = MODE === "declined" ? "Your card was declined. Try a different card."
@@ -297,6 +305,34 @@ test("Shopify-shaped card frames, NO hints from the agent: each value goes into 
     assert.deepEqual([...new Set(typedIn.map((x) => x.frame))].sort().slice(0, 3), ["expiry", "name", "number"]);
     assert.ok(z.sites.find((x) => x.tag === "sf").cardnumber, "the live number field held the card when Pay was pressed");
     assert.equal(hasPan(r.text), false);
+});
+
+test("a refusal that never says 'declined' (Shopify's error banner) is read as declined, and the banner text comes back", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(seedToken(z.api, { amount: 7, merchant: SHOP }), "softdecline", { tag: "soft" });
+    assert.equal(r.parsed?.status, "declined", r.text);
+    assert.match(r.text, /issue processing your payment/);
+    assert.match(r.parsed.note, /still works until it expires/);
+    assert.equal(z.api.callsTo("/api/tokens/burn").length, 0, "a declined payment records nothing as paid");
+});
+
+test("an error banner the bridge has no words for stays 'unconfirmed', but its text is handed to the agent", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(seedToken(z.api, { amount: 7, merchant: SHOP }), "oddbanner", { tag: "odd" });
+    assert.equal(r.parsed?.status, "unconfirmed", r.text);
+    assert.match(r.text, /Something unexpected happened \(ref 7Q2\)/);
+});
+
+test("a card larger than what the shop took: the result names the surplus and says when it comes back", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(seedToken(z.api, { amount: 9, merchant: SHOP }), "ok", { tag: "surplus" });
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+    assert.deepEqual([r.parsed.surplus.card_amount, r.parsed.surplus.charged, r.parsed.surplus.coming_back], [9, 7, 2]);
+    assert.match(r.parsed.surplus.when, /after the shop settles/);
+    // An exact-amount card says nothing about a surplus.
+    const exact = await pay(seedToken(z.api, { amount: 7, merchant: SHOP }), "ok", { tag: "exact" });
+    assert.equal(exact.parsed?.status, "confirmed", exact.text);
+    assert.equal(exact.parsed.surplus, undefined);
 });
 
 test("#1 deal order paid: the code is typed BEFORE the card, the total comes down to the card amount, then the card is typed; the code is in no result", async () => {

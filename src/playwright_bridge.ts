@@ -4,7 +4,7 @@
 import type { CardData, PaymentResult, CheckoutHints, DealPayment } from "./types.js";
 import { withTimeout, TimeoutError } from "./lib/with-timeout.js";
 import { launchBrowser } from "./lib/browser.js";
-import { checkPaymentPage, checkDealCodePage, isTrustedCardFrame, type LockCheck } from "./lib/domain-lock.js";
+import { checkPaymentPage, checkDealCodePage, isTrustedCardFrame, isCardProviderFrame, type LockCheck } from "./lib/domain-lock.js";
 import { scrubCardValues } from "./failure_taxonomy.js";
 import { extractCheckoutTotalStrict } from "./lib/extract-total-price.js";
 
@@ -40,7 +40,7 @@ export async function fillCheckoutForm(
     deal?: DealPayment
 ): Promise<PaymentResult> {
     // Kept only to scrub output; the bridge wipes cardData itself.
-    const secrets: Secrets = { number: cardData.number, cvv: cardData.cvv, code: deal?.code ?? undefined };
+    const secrets: Secrets = { number: cardData.number, cvv: cardData.cvv, code: deal?.code ?? undefined, expMonth: cardData.exp_month, expYear: cardData.exp_year };
     const dealState: DealState = {};
     let browser: import("playwright").Browser | null = null;
     let page: Page | undefined;
@@ -93,6 +93,17 @@ export async function fillCheckoutForm(
         return finish(await settleDealCode(dealState.total !== undefined ? { ...result, amount: dealState.total } : result), secrets);
     } catch (err: unknown) {
         if (err instanceof TimeoutError) {
+            // Pay was pressed (or may have been) before the time ran out: an order may exist.
+            // That is 'unconfirmed' — "do not retry blindly" — not an error that reads as
+            // "nothing happened" (independent review, 27/11/2026).
+            if (dealState.payPressed) {
+                return finish(await settleDealCode({
+                    success: false,
+                    status: 'unconfirmed',
+                    message: `Card details were submitted, then the checkout ran out of time (${CHECKOUT_HARD_TIMEOUT_MS / 1000}s) before any order confirmation was seen. ` +
+                        `The token was NOT burned — verify whether the order went through before retrying (avoid double-charge).`,
+                }), secrets);
+            }
             return finish(await settleDealCode({
                 success: false,
                 status: 'error',
@@ -114,7 +125,25 @@ export async function fillCheckoutForm(
     }
 }
 
-type Secrets = { number?: string; cvv?: string; code?: string };
+type Secrets = { number?: string; cvv?: string; code?: string; expMonth?: string; expYear?: string };
+
+/**
+ * Cut THIS card's expiry out of a text, in the spellings a page or a browser error would use
+ * (08/29, 08 / 29, 08-29, 08/2029). An expiry alone pays for nothing, but it is the card's and
+ * has no business in a result. Only this card's own month and year — other dates stay readable.
+ */
+export function hideExpiry(text: string, secrets: { expMonth?: string; expYear?: string }): string {
+    const mm = (secrets.expMonth || "").replace(/\D/g, "").padStart(2, "0");
+    const yyyy = (secrets.expYear || "").replace(/\D/g, "");
+    if (!text || mm.length !== 2 || mm === "00" || (yyyy.length !== 2 && yyyy.length !== 4)) return text;
+    const yy = yyyy.slice(-2);
+    const m = mm.startsWith("0") ? `0?${mm[1]}` : mm;
+    // Not inside a longer date or number: "2026-08-29" keeps its "08-29".
+    return text.replace(new RegExp(`(?<![\\d/\\-])${m}\\s{0,2}[/\\-]\\s{0,2}(?:20)?${yy}(?![\\d/\\-])`, "g"), "[EXP_REDACTED]");
+}
+
+/** Per page: what the page said just before Pay was first pressed (see detectPaymentOutcome). */
+const textBeforePay = new WeakMap<Page, string>();
 type DealState = {
     /** The page total read after the code was applied. */
     total?: number;
@@ -140,9 +169,10 @@ export function hideDealCode(text: string, code: string | undefined): string {
 /** Last stop before a result leaves the bridge: no card value and no deal code in any string. */
 function finish(r: PaymentResult, secrets: Secrets): PaymentResult {
     // The code is cut out FIRST: card scrubbing must not chew a piece out of it and leave the rest readable.
-    const out: PaymentResult = { ...r, message: scrubCardValues(hideDealCode(r.message, secrets.code), secrets) };
+    const clean = (t: string) => hideExpiry(scrubCardValues(hideDealCode(t, secrets.code), secrets), secrets);
+    const out: PaymentResult = { ...r, message: clean(r.message) };
     if (r.page_detail) {
-        out.page_detail = scrubCardValues(hideDealCode(r.page_detail, secrets.code), secrets).slice(0, PAGE_DETAIL_MAX);
+        out.page_detail = clean(r.page_detail).slice(0, PAGE_DETAIL_MAX);
     }
     if (r.receipt_id !== undefined) {
         // An "order number" that holds the code is dropped outright, like one that holds the card.
@@ -212,6 +242,9 @@ class CardGate {
         this.page.off('framenavigated', this.onNav);
     }
 
+    /** The page this gate watches. */
+    pageOf(): Page { return this.page; }
+
     /** Stop everything: the page itself has gone somewhere else. */
     moved(): LockCheck | null {
         if (this.movedTo) return blockedMove(this.movedTo);
@@ -229,7 +262,15 @@ class CardGate {
             if (originOf(frame.url()) !== this.lockedOrigin) return false;
             return (await looksLikeCardField(el, kind)) && (await isHumanVisible(el));
         }
-        return isTrustedCardFrame(frame.url(), this.lockedDomain);
+        if (!isTrustedCardFrame(frame.url(), this.lockedDomain)) return false;
+        // A card provider's own frame holds only card fields. A frame of the STORE's site is
+        // the store's page in a box: a selector (from a poisoned hint, or an agent that was
+        // talked into it) could name the note field of a support widget in such a frame, and
+        // until 1.12.4 the card number was typed there — the frame passed the origin check and
+        // nothing looked at the field (independent review, 27/11/2026). Same rule as the main
+        // page: it must look like a card field and a person must be able to see it.
+        if (isCardProviderFrame(frame.url())) return true;
+        return (await looksLikeCardField(el, kind)) && (await isHumanVisible(el));
     }
 }
 
@@ -359,6 +400,7 @@ const SHOPIFY_CARD_PRESET: CheckoutHints = {
     iframe_selector: "card-fields", card_selector: "#number", exp_selector: "#expiry",
     cvv_selector: "#verification_value", name_selector: "#name", submit_selector: "#checkout-pay-button",
 };
+const CARD_FRAMES_WAIT_MS = 8_000; // for every attached card frame to load its own page
 const RECEIPT_WAIT_MS = 6_000;   // after a confirmation is seen: how long to wait for the order number to be drawn
 
 // URL of a post-payment page (we additionally require the URL to have moved off the checkout page)
@@ -368,7 +410,23 @@ const SUCCESS_TEXT_RE = /thank you for your (?:order|purchase|payment)|your orde
 // Decline / failure signals
 const DECLINE_TEXT_RE = /(?:card|payment|transaction) (?:was )?declined|payment (?:failed|unsuccessful|was not|could not be processed)|(?:invalid|incorrect) (?:card|cvv|cvc|security code|card number|expiry)|insufficient funds|try (?:a |another )?(?:different )?card|card (?:was )?not accepted|we (?:couldn'?t|could not) process/i;
 // Real order/confirmation number to use as receipt_id (only when confirmed)
-const RECEIPT_RE = /(?:order|confirmation|receipt)\s*(?:number|no\.?|#)?[:\s#]*([A-Z0-9][A-Z0-9-]{3,})/i;
+// Read in two passes (readReceiptId). The old single pattern let ANY word after "order" stand
+// in — "Order 2-pack candles" gave "2-pack", "Order\n10001" took the next line's zip code —
+// and returned it ahead of the real "Confirmation #…" further down (independent review, 27/11/2026).
+//   1. LABELLED: order / confirmation / receipt, then "number" / "no." / "id" or a ":" or "#",
+//      then the id. One line break is allowed around the label (pages draw label and value in
+//      separate elements) — but a bare "Order" followed by a line break introduces nothing.
+//   2. LOOSE, only when no labelled id exists: the same words directly followed by the id on
+//      the SAME line, and the id must look like one — capitals and digits, not a date.
+const RECEIPT_LABELLED_RE = /(?:order|confirmation|receipt)[ \t]*\n?[ \t]*(?:(?:number|no\.?|id)(?![A-Za-z])[ \t]*\n?[ \t]*[:#]?|[:#])[ \t]*\n?[ \t]*#?[ \t]*([A-Za-z0-9][A-Za-z0-9-]{2,63})/gi;
+const RECEIPT_LOOSE_RE = /(?:[Oo]rder|ORDER|[Cc]onfirmation|CONFIRMATION|[Rr]eceipt|RECEIPT)[ \t]+([A-Z0-9][A-Z0-9-]{3,63})(?![A-Za-z0-9-])/g;
+const LOOKS_LIKE_DATE_RE = /^(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}-\d{1,2}-\d{2,4})$/;
+export function readReceiptId(text: string): string | undefined {
+    const usable = (id: string) => /\d/.test(id) && !LOOKS_LIKE_DATE_RE.test(id);
+    const labelled = Array.from(text.matchAll(RECEIPT_LABELLED_RE)).map((m) => m[1]).find(usable);
+    if (labelled) return labelled;
+    return Array.from(text.matchAll(RECEIPT_LOOSE_RE)).map((m) => m[1]).find(usable);
+}
 
 // What a checkout says in its ERROR BANNER when the card did not go through, in words that
 // do not name a "decline" (Shopify: "There was an issue processing your payment. Try again or
@@ -384,20 +442,48 @@ const ALERT_DECLINE_RE = /(?:issue|problem|error|trouble) (?:processing|with) (?
  */
 async function readPageAlerts(page: Page): Promise<string> {
     return page.evaluate(() => {
+        // Cut at a SPACE, never inside a word: a deal code or a card number that sat across the
+        // cut used to leave here as a fragment the scrubbing in finish() no longer recognised
+        // (independent review, 27/11/2026). A word longer than the limit is dropped whole.
+        const cutAtSpace = (t: string, max: number): string => {
+            if (t.length <= max) return t;
+            const head = t.slice(0, max + 1);
+            const at = head.lastIndexOf(" ");
+            return at > 0 ? head.slice(0, at) : "";
+        };
         const seen = new Set<string>();
         for (const el of Array.from(document.querySelectorAll('[role="alert"], [aria-live="assertive"], [role="status"][aria-live], [class*="error" i][class*="banner" i], [class*="notice" i][class*="error" i]'))) {
             const r = el.getBoundingClientRect();
             const st = getComputedStyle(el);
             if (r.width < 1 || r.height < 1 || st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") < 0.1) continue;
             const t = ((el as HTMLElement).innerText || "").replace(/\s+/g, " ").trim();
-            if (t.length >= 8) seen.add(t.slice(0, 200));
+            if (t.length >= 8) seen.add(cutAtSpace(t, 200));
             if (seen.size >= 3) break;
         }
-        return Array.from(seen).join(" | ").slice(0, 300);
+        return cutAtSpace(Array.from(seen).join(" | "), 300);
     }).catch(() => "");
 }
 
 type OutcomeKind = 'confirmed' | 'declined' | 'unconfirmed';
+
+/** The whole line a decline phrase sits on (readableText puts one text node per line). */
+const DECLINE_LINE_RE = new RegExp(`[^\\n]*(?:${DECLINE_TEXT_RE.source})[^\\n]*`, "i");
+function cutWords(t: string, max: number): string {
+    const s = t.replace(/\s+/g, " ").trim();
+    if (s.length <= max) return s;
+    const at = s.slice(0, max + 1).lastIndexOf(" ");
+    return at > 0 ? s.slice(0, at) : "";
+}
+/**
+ * The lines of `now` that were not on the page in `before` (one line per text node, compared
+ * as whole lines). With no snapshot — Pay was pressed by a path that took none — nothing is
+ * "known old", so every line counts as new: the judgement falls back to what it was.
+ */
+export function textNewSince(before: string | undefined, now: string): string {
+    if (before === undefined) return now;
+    const old = new Set(before.split("\n").map((l) => l.trim()).filter(Boolean));
+    return now.split("\n").map((l) => l.trim()).filter((l) => l && !old.has(l)).join("\n");
+}
 
 /**
  * The text a person looking at the page can actually read (audit T12 F6, M.7).
@@ -473,24 +559,36 @@ async function detectPaymentOutcome(
             continue;
         }
 
-        // Decline is a definitive negative — check first.
         const alerts = await readPageAlerts(page);
-        if (DECLINE_TEXT_RE.test(bodyText) || ALERT_DECLINE_RE.test(alerts)) {
-            return { kind: 'declined', page_said: alerts || undefined };
-        }
-
         const movedOff = (() => {
             try { const u = new URL(currentUrl); return (u.origin + u.pathname) !== checkoutPath; } catch { return false; }
         })();
         const urlSignal = movedOff && SUCCESS_URL_RE.test(currentUrl);
         const textSignal = SUCCESS_TEXT_RE.test(bodyText);
 
+        // Order of judgement (changed in 1.12.4, independent review 27/11/2026). Until then the
+        // page-wide decline words were tested FIRST and on ALL the text: a thank-you page or a
+        // checkout whose help text says "What if my card was declined?" was reported 'declined'
+        // for an order that had gone through — an invitation to pay twice.
+        //   1. The page has MOVED to a confirmation address → confirmed.
+        //   2. The page's own ERROR BANNER says the card did not go through → declined.
+        //   3. Confirmation words on the page → confirmed.
+        //   4. Decline words in text that was NOT on the page before Pay was pressed → declined.
+        //      Help text, FAQs and product notes were there before; a shop's refusal is new.
+        const alertDeclined = ALERT_DECLINE_RE.test(alerts) || DECLINE_TEXT_RE.test(alerts);
+        if (!urlSignal && alertDeclined) {
+            return { kind: 'declined', page_said: alerts || undefined };
+        }
+        if (!urlSignal && !textSignal) {
+            const fresh = textNewSince(textBeforePay.get(page), bodyText);
+            if (DECLINE_TEXT_RE.test(fresh)) {
+                return { kind: 'declined', page_said: alerts || cutWords(fresh.match(DECLINE_LINE_RE)?.[0] ?? '', 200) || undefined };
+            }
+        }
+
         if (urlSignal || textSignal) {
-            // The first candidate that looks like an order NUMBER (it holds a digit). The pattern
-            // alone also matches plain words after "order" — "Order summary", "Order discount" —
-            // and the first of those used to be returned as the receipt id.
-            const readReceipt = (text: string) =>
-                Array.from(text.matchAll(new RegExp(RECEIPT_RE.source, "gi"))).map((m) => m[1]).find((id) => /\d/.test(id));
+            // The first candidate that looks like an order NUMBER (readReceiptId).
+            const readReceipt = readReceiptId;
             let receipt = readReceipt(bodyText);
             // The payment IS confirmed here; only the order number may still be missing. A
             // thank-you page is often recognised by its URL before its text is drawn (Shopify:
@@ -561,6 +659,9 @@ async function clickIfStillLocked(gate: CardGate, btn: ElementHandle, dealState?
             // Marked BEFORE the click: a click that throws may still have gone through, and
             // "Pay may have been pressed" is what decides whether a deal code is taken back.
             if (dealState) dealState.payPressed = true;
+            // What the page says NOW, before it answers the payment (first press only).
+            const pg = gate.pageOf();
+            if (!textBeforePay.has(pg)) textBeforePay.set(pg, await readableText(pg).catch(() => ""));
             await btn.click();
             return 'clicked';
         }
@@ -1009,11 +1110,26 @@ async function _fillCheckoutFormInner(
                 // Card frames load after the page; until then they sit at about:blank
                 // and fail the origin check.
                 await page.waitForLoadState("load", { timeout: 10_000 }).catch(() => {});
-                cardContexts = page.frames().filter((f) =>
+                const loadedCardFrames = () => page.frames().filter((f) =>
                     f !== page.mainFrame() &&
                     f.name().includes(frameName) &&
                     isTrustedCardFrame(f.url(), cardData.merchant_domain)
                 );
+                // Wait until EVERY card frame the page has attached has its own page (bounded).
+                // One look right after 'load' could find only the number frame — or none — and
+                // this branch (selectors given by the agent, e.g. from get_merchant_hints) did not
+                // wait at all, so an agent that followed the hints was the one more likely to
+                // fail (independent review, 27/11/2026).
+                const attachedCardFrames = () => page.$$eval('iframe', (els, n) =>
+                    els.filter((e) => (e.getAttribute('name') || '').includes(n as string)).length, frameName).catch(() => 0);
+                const framesUntil = Date.now() + CARD_FRAMES_WAIT_MS;
+                for (;;) {
+                    const attached = await attachedCardFrames();
+                    if (attached > 0 && loadedCardFrames().length >= attached) break;
+                    if (Date.now() >= framesUntil) break;
+                    await page.waitForTimeout(400).catch(() => {});
+                }
+                cardContexts = loadedCardFrames();
             }
 
             // Which frame is FOR which field. A hosted card form can give every field its own
@@ -1031,9 +1147,20 @@ async function _fillCheckoutFormInner(
                 const own = (ctx as Frame).name().split(frameName).join("");
                 return FRAME_FOR[kind].test(own) ? 1 : 0;
             };
+            // A frame NAMED for one field never receives another field's value. The frames of
+            // such a form each hold dead copies of every input; when the frame for this field
+            // has not loaded, falling back to a sibling typed the value into a dead copy and
+            // counted the field as filled (independent review, 27/11/2026). Frames that are not
+            // named for any field (one frame holding the whole card form) are used as before.
+            const namedForAnother = (ctx: Frame | Page, kind: FieldKind): boolean => {
+                if (!frameName || ctx === page) return false;
+                const own = (ctx as Frame).name().split(frameName).join("");
+                if (FRAME_FOR[kind].test(own)) return false;
+                return (Object.keys(FRAME_FOR) as FieldKind[]).some((k) => k !== kind && FRAME_FOR[k].test(own));
+            };
             const fillHint = async (selector: string | undefined, value: string, kind: FieldKind, contexts: (Frame | Page)[]): Promise<boolean> => {
                 if (!isPlainCss(selector)) return false;
-                const inOrder = [...contexts].sort((a, b) => frameRank(b, kind) - frameRank(a, kind));
+                const inOrder = contexts.filter((c) => !namedForAnother(c, kind)).sort((a, b) => frameRank(b, kind) - frameRank(a, kind));
                 for (const ctx of inOrder) {
                     const el = await ctx.$(selector).catch(() => null);
                     if (el) return smartFill(gate, el, value, kind);

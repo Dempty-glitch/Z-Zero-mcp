@@ -519,24 +519,29 @@ const RECORD_PAUSE_MS = [800, 2500];
  * the agent "token burned". So the answer is read, a failure that may pass (no answer, 5xx) is
  * tried again, and the caller is told the truth.
  *
- * A 4xx is not retried: the server understood and said no. One exception — "not found" on a
- * SECOND or later attempt can only mean an earlier attempt got through and its answer was
- * lost: the token is no longer ACTIVE because we used it. That counts as recorded.
+ * A 4xx is not retried: the server understood and said no.
+ *
+ * "An earlier attempt got through and its answer was lost" is answered by the SERVER (since
+ * 27/11/2026 it replies 200 with already_recorded:true to a confirmed payment it already
+ * holds, and 503 — never 404 — when it could not write). Until 1.12.4 this function guessed
+ * that case from a 404 on a second attempt; a 404 after a failed write then read as
+ * "recorded" while the token was still ACTIVE (independent review). No guess is made now.
  */
 export async function recordPaymentRemote(token: string, receipt_id?: string, opts: { pauseMs?: number[] } = {}): Promise<PaymentRecord> {
     const pauses = opts.pauseMs ?? RECORD_PAUSE_MS;
     let last: { error?: string; status?: number } = {};
+    let made = 0;
     for (let attempt = 1; attempt <= RECORD_ATTEMPTS; attempt++) {
         const data = await internalApiRequest('/api/tokens/burn', 'POST', { token, receipt_id, success: true });
         if (data && !data.error) return { recorded: true, attempts: attempt };
         const status = typeof data?.status === "number" ? data.status : undefined;
         last = { error: typeof data?.error === "string" ? data.error.slice(0, 80) : "NO_ANSWER", status };
-        if (status === 404 && attempt > 1) return { recorded: true, attempts: attempt };
         const mayPass = status === undefined || status >= 500 || status === 429;
+        made = attempt;
         if (!mayPass || attempt === RECORD_ATTEMPTS) break;
         await new Promise((done) => setTimeout(done, pauses[attempt - 1] ?? 2500));
     }
-    return { recorded: false, attempts: RECORD_ATTEMPTS, ...last };
+    return { recorded: false, attempts: made, ...last };
 }
 
 // ──────────────────────────────────────────────────────────────────────────────

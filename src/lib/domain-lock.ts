@@ -152,6 +152,18 @@ const CARD_FRAME_SUFFIXES: string[] = [
  * really comes from the locked store or a payment provider — judged by its
  * origin, never by the frame's self-chosen name (audit MCP-03 / N3).
  */
+/**
+ * Is this frame served by a card-field PROVIDER (Stripe, Shopify's card host, …) — as opposed
+ * to merely being a frame of the store's own site? A provider's frame holds nothing but card
+ * fields; a frame of the store can hold anything (a support widget, an order note), so a field
+ * inside one has to pass the same checks as a field on the store's main page.
+ */
+export function isCardProviderFrame(frameUrl: string): boolean {
+    const host = publicHostOf(frameUrl);
+    if (!host) return false;
+    return CARD_FRAME_SUFFIXES.some((s) => host === s.slice(1) || host.endsWith(s));
+}
+
 export function isTrustedCardFrame(frameUrl: string, lockedDomain: string | null | undefined): boolean {
     const host = publicHostOf(frameUrl);
     if (!host) return false;

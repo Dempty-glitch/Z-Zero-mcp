@@ -118,7 +118,17 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
         </div>
         ${box}
         <p id="msg"></p>
-        <form id="f">${mode === "shopframes"
+        ${mode.startsWith("faq") ? '<section><h3>Need help?</h3><p>What if my card was declined? Payment failed before? Try a different card.</p></section>' : ""}
+        ${mode === "widget" ? `<iframe name="support-frame" src="/deal-widget?tag=${tag}" width="300" height="60"></iframe>` : ""}
+        <form id="f">${mode === "lateframes"
+          // The card frames are attached 1.5s AFTER the page has loaded.
+          ? `<span id="late"></span><button id="checkout-pay-button" type="submit">Pay now</button>
+             <script>setTimeout(() => { document.getElementById("late").innerHTML = ${JSON.stringify(["number", "expiry", "verification_value", "name"].map((f) => `<iframe name="card-fields-${f}-x1y2" src="/deal-cardframe?f=${f}&tag=${tag}" width="300" height="40"></iframe>`).join(""))}; }, 1500);</script>`
+          : mode === "oneframe"
+          // The expiry frame never gets its own page (stays about:blank): it must NOT be replaced by a sibling.
+          ? ["number", "expiry", "verification_value", "name"].map((f) => `<iframe name="card-fields-${f}-x1y2" src="${f === "expiry" ? "about:blank" : `/deal-cardframe?f=${f}&tag=${tag}`}" width="300" height="40"></iframe>`).join("") +
+            '<button id="checkout-pay-button" type="submit">Pay now</button>'
+          : mode === "shopframes"
           // A Shopify checkout: one frame per card field, EVERY frame holds all four inputs, only
           // the one the frame is named after is live. No card input on the page itself.
           ? ["number", "expiry", "verification_value", "name"].map((f) => `<iframe name="card-fields-${f}-x1y2" src="/deal-cardframe?f=${f}&tag=${tag}" width="300" height="40"></iframe>`).join("") +
@@ -170,9 +180,9 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
         }
         document.getElementById("f").addEventListener("submit", (e) => {
             e.preventDefault();
-            const cardnumber = MODE === "shopframes" ? frames["card-fields-number-x1y2"].document.getElementById("number").value : e.target.cardnumber.value;
+            const cardnumber = ["shopframes", "lateframes", "oneframe"].includes(MODE) ? frames["card-fields-number-x1y2"].document.getElementById("number").value : e.target.cardnumber.value;
             zzRecord({ tag: "${tag}", cardnumber, charged: total, typed }).then(() => {
-                if (MODE === "silent") return;
+                if (MODE === "silent" || MODE === "faqsilent") return;
                 // "softdecline": the shop refuses the card in words that never say "declined" (Shopify's banner).
                 // "oddbanner": an error banner the bridge has no words for.
                 // "slowdecline": the shop says it is working for longer than the usual watch, THEN refuses.
@@ -189,6 +199,12 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
                 }
                 // "latenumber": like a Shopify thank-you page — the URL moves first, the number is drawn later.
                 if (MODE === "latenumber") { location.href = "/deal-thank-you"; return; }
+                // "faqthanks": a thank-you page whose help text talks about declined cards.
+                if (MODE === "faqthanks") { location.href = "/deal-thank-you-faq"; return; }
+                // "oddorder": words after "Order" that are not an order number, then the real one.
+                if (MODE === "oddorder") { document.getElementById("ok").innerText = "Thank you for your order!\\nOrder 2-pack candles\\nOrder\\n10001\\nOrder 2026-11-27\\nConfirmation #A2J0GRR5J"; return; }
+                // "longbanner": an error banner far longer than what is handed back.
+                if (MODE === "longbanner") { document.getElementById("ok").innerHTML = '<div role="alert">Something unexpected happened. ' + "word ".repeat(34) + 'REFCODE-12345-ABCDE-67890-CROSSES-THE-LIMIT and more text after it.</div>'; return; }
                 document.getElementById("ok").innerText = MODE === "declined" ? "Your card was declined. Try a different card."
                     : "Thank you for your order! Order number: " + (MODE === "echo" ? typed : "ORD-7001");
             });
@@ -196,8 +212,14 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
         </script>`);
 });
 z.sites.page("/deal-cardframe", ({ res, q, html, RECORDER }) => html(res, `${RECORDER}
-    ${["number", "expiry", "verification_value", "name"].map((id) => `<input id="${id}" type="text" style="width:60px"
+    ${["number", "expiry", "verification_value", "name"].map((id) => `<input id="${id}" type="text" style="width:60px" autocomplete="${{ number: "cc-number", expiry: "cc-exp", verification_value: "cc-csc", name: "cc-name" }[id]}"
         oninput="zzRecord({ tag: '${q("tag")}_frame', frame: '${q("f")}', field: '${id}', live: ${id === q("f")}, len: this.value.length })" />`).join("")}`));
+z.sites.page("/deal-widget", ({ res, q, html, RECORDER }) => html(res, `${RECORDER}
+    <label>Message to support <input id="customer-note" type="text" oninput="zzRecord({ tag: '${q("tag")}_widget', len: this.value.length })" /></label>
+    <input id="customer-note-2" type="text" oninput="zzRecord({ tag: '${q("tag")}_widget', len: this.value.length })" />`));
+z.sites.page("/deal-thank-you-faq", ({ res, html }) => html(res, `
+    <h1>Thank you, Test!</h1><p>Your order is confirmed</p><p>Confirmation #B7K2MMQ9X</p>
+    <h2>Help</h2><p>What if my card was declined? If your payment failed, try a different card.</p>`));
 z.sites.page("/deal-thank-you", ({ res, html }) => html(res, `
     <h1>Thank you, Test!</h1><p>Your order is confirmed</p><div id="n"></div><h2>Order summary</h2>
     <script>setTimeout(() => { document.getElementById("n").innerText = "Confirmation #A2J0GRR5J"; }, 2000);</script>`));
@@ -919,12 +941,30 @@ test("it stays unable for all three attempts: PAID_BUT_NOT_RECORDED, with what t
     assert.equal(burnCalls().length, 3);
 });
 
-test("an attempt got through but its answer was lost (503, then 'not found'): that is recorded, not a failure", async () => {
+test("an attempt got through but its answer was lost: the SERVER says 'already recorded' (503, then 200) → BURNED", async () => {
     z.api.reset(); z.sites.reset();
-    const r = await withBurn([[503, { error: "BURN_UNAVAILABLE" }], [404, { error: "Token not found or already used/cancelled" }]],
+    const r = await withBurn([[503, { error: "BURN_UNAVAILABLE" }], [200, { status: "BURNED", token_status: "USED", already_recorded: true }]],
         () => pay(dealToken(), "ok", { tag: "lost" }));
     assert.deepEqual([r.parsed.status, r.parsed.token_status], ["confirmed", "BURNED"], r.text);
+    assert.ok(!("not_recorded" in r.parsed));
     assert.equal(burnCalls().length, 2);
+});
+
+test("503, then 'not found': NOT taken for recorded any more — the answer is PAID_BUT_NOT_RECORDED with the true attempt count", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withBurn([[503, { error: "BURN_UNAVAILABLE" }], [404, { error: "Token not found or already used/cancelled" }]],
+        () => pay(dealToken(), "ok", { tag: "lost404" }));
+    assert.deepEqual([r.parsed.status, r.parsed.token_status], ["confirmed", "PAID_BUT_NOT_RECORDED"], r.text);
+    assert.match(r.parsed.not_recorded.what, /after 2 attempts/);
+    assert.equal(burnCalls().length, 2);
+});
+
+test("'not found' on the FIRST attempt: one call, and the answer says 1 attempt (it used to say 3)", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withBurn([[404, { error: "Token not found or already used/cancelled" }]], () => pay(dealToken(), "ok", { tag: "first404" }));
+    assert.equal(r.parsed.token_status, "PAID_BUT_NOT_RECORDED", r.text);
+    assert.match(r.parsed.not_recorded.what, /after 1 attempts/);
+    assert.equal(burnCalls().length, 1);
 });
 
 test("an ordinary payment that is recorded at once: one call, BURNED, nothing new in the answer", async () => {
@@ -933,4 +973,125 @@ test("an ordinary payment that is recorded at once: one call, BURNED, nothing ne
     assert.deepEqual([r.parsed.status, r.parsed.token_status], ["confirmed", "BURNED"], r.text);
     assert.ok(!("not_recorded" in r.parsed));
     assert.equal(burnCalls().length, 1);
+});
+
+// ─── independent review of 27/11/2026 (handoff sections 7–10): each finding as a test ──────
+const plain = () => seedToken(z.api, { amount: 7, merchant: SHOP });
+const SHOPIFY_HINTS = { iframe_selector: "card-fields", card_selector: "#number", exp_selector: "#expiry", cvv_selector: "#verification_value", name_selector: "#name", submit_selector: "#checkout-pay-button" };
+
+test("help text that talks about declined cards was on the page BEFORE Pay: a payment that goes through is 'confirmed', not 'declined'", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "faq", { tag: "faq" });
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+    assert.equal(r.parsed.receipt_id, "ORD-7001");
+});
+
+test("a thank-you page whose help text says 'card was declined … try a different card' is 'confirmed' (the page moved to a confirmation address)", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "faqthanks", { tag: "faqthanks" });
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+    assert.equal(r.parsed.receipt_id, "B7K2MMQ9X");
+});
+
+test("the same help text and NO answer from the shop: 'unconfirmed' — old page text is not a refusal", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "faqsilent", { tag: "faqsilent" });
+    assert.equal(r.parsed?.status, "unconfirmed", r.text);
+    assert.equal(z.api.callsTo("/api/tokens/burn").length, 0);
+});
+
+test("a refusal written into the page after Pay, outside any alert element, is still read as 'declined'", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "declined", { tag: "newdecl" });
+    assert.equal(r.parsed?.status, "declined", r.text);
+    assert.match(r.text, /Your card was declined/, "the refusal's own words come back even without an alert element");
+    assert.match(r.parsed.note, /untrusted_page_data\.text/);
+    assert.doesNotMatch(r.parsed.note, /page_detail/);
+});
+
+test("words after 'Order' that are not an order number ('2-pack', a zip on the next line, a date) are passed over for the real one", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "oddorder", { tag: "oddorder" });
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+    assert.equal(r.parsed.receipt_id, "A2J0GRR5J");
+});
+
+test("an error banner longer than what is handed back is cut at a space: no word arrives cut in two", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "longbanner", { tag: "longbanner" });
+    assert.equal(r.parsed?.status, "unconfirmed", r.text);
+    const said = r.parsed.untrusted_page_data.text;
+    assert.match(said, /Something unexpected happened/);
+    assert.ok(!/REFCODE/.test(said) || /REFCODE-12345-ABCDE-67890-CROSSES-THE-LIMIT/.test(said), `a word was cut in two: …${said.slice(-60)}`);
+    assert.match(said, /word$/, "the text ends on a whole word");
+});
+
+test("card frames attached 1.5s after the page loaded, selectors GIVEN by the agent (as get_merchant_hints hands them out): found, filled, paid", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "lateframes", { tag: "late2", hints: SHOPIFY_HINTS });
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+    const typedIn = z.sites.records.filter((x) => x.tag === "late2_frame");
+    assert.deepEqual(typedIn.filter((x) => !x.live), [], "nothing was typed into a dead copy of a field");
+    assert.deepEqual([...new Set(typedIn.map((x) => x.frame))].sort(), ["expiry", "name", "number", "verification_value"]);
+});
+
+test("the expiry frame never loads: the expiry is NOT typed into the dead copy inside a sibling frame", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "oneframe", { tag: "one" });
+    const typedIn = z.sites.records.filter((x) => x.tag === "one_frame");
+    assert.deepEqual(typedIn.filter((x) => !x.live), [], `a value went into a dead copy: ${JSON.stringify(typedIn.filter((x) => !x.live))}`);
+    assert.ok(!typedIn.some((x) => x.field === "expiry"), "no expiry field was typed at all");
+    assert.equal(hasPan(r.text), false);
+});
+
+test("a frame of the store's own site that is NOT a card form (a support widget): selectors pointing into it get no card value", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "widget", { tag: "wid", hints: { iframe_selector: "support-frame", card_selector: "#customer-note", cvv_selector: "#customer-note-2" } });
+    assert.deepEqual(z.sites.records.filter((x) => x.tag === "wid_widget"), [], "something was typed into the support widget");
+    // The page also has its ordinary card fields: those are found and paid with, as on any page.
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+    assert.equal(hasPan(r.text), false);
+});
+
+test("actual_amount below zero is refused by the tool before anything happens", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await z.call("execute_payment", { token: plain(), checkout_url: page("ok", "neg"), actual_amount: -5 });
+    assert.equal(r.isError, true, r.text);
+    assert.match(r.text, /cannot be negative|actual_amount/);
+    assert.equal(cardTypedOn("neg"), false);
+});
+
+test("pure readers: order number, new-text diff, this card's expiry", async () => {
+    const { readReceiptId, textNewSince, hideExpiry } = await import(`${process.env.ZZ_TARGET}/dist/playwright_bridge.js`);
+    // order number
+    for (const [text, want] of [
+        ["Thank you! Order 2-pack candles\nConfirmation #A2J0GRR5J", "A2J0GRR5J"],
+        ["Order 30-day return policy\nConfirmation #A2J0GRR5J", "A2J0GRR5J"],
+        ["Order 2026-11-27\nConfirmation #A2J0GRR5J", "A2J0GRR5J"],
+        ["Order\n10001\nConfirmation #A2J0GRR5J", "A2J0GRR5J"],
+        ["Confirmation\n#PMDDWKI4L", "PMDDWKI4L"],
+        ["Confirmation #123", "123"],
+        ["Order number: ORD-7001", "ORD-7001"],
+        ["Order number\n48213", "48213"],
+        ["Order No. 55012", "55012"],
+        ["Order #1001", "1001"],
+        ["Receipt: R-2291", "R-2291"],
+        ["Order 778812 has been placed", "778812"],
+        ["Order summary\nOrder discount\nOrder updates", undefined],
+        ["Order 2-pack candles", undefined],
+        ["Order\n80203", undefined],
+        ["Order 2026-11-27", undefined],
+        ["Order notes 12345 were saved", undefined],
+    ]) assert.equal(readReceiptId(text), want, JSON.stringify(text));
+    // new text
+    assert.equal(textNewSince("Checkout\nWhat if my card was declined?", "Checkout\nWhat if my card was declined?\nThank you"), "Thank you");
+    assert.equal(textNewSince("Checkout\nTotal $7.00", "Checkout\nTotal $7.00\nYour card was declined."), "Your card was declined.");
+    assert.equal(textNewSince(undefined, "a\nb"), "a\nb", "no snapshot: everything counts as new");
+    assert.equal(textNewSince("", "a"), "a");
+    // expiry of THIS card only
+    const exp = { expMonth: "08", expYear: "2029" };
+    assert.equal(hideExpiry("exp 08/29, 08 / 29, 8/29, 08-29, 08/2029 ok", exp), "exp [EXP_REDACTED], [EXP_REDACTED], [EXP_REDACTED], [EXP_REDACTED], [EXP_REDACTED] ok");
+    assert.equal(hideExpiry("ships 11/27, order of 2026-08-29, ref 108/295", exp), "ships 11/27, order of 2026-08-29, ref 108/295");
+    assert.equal(hideExpiry("exp 12/30", { expMonth: "12", expYear: "30" }), "exp [EXP_REDACTED]");
+    assert.equal(hideExpiry("exp 08/29", {}), "exp 08/29");
 });

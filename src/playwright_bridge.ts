@@ -172,7 +172,10 @@ function finish(r: PaymentResult, secrets: Secrets): PaymentResult {
     const clean = (t: string) => hideExpiry(scrubCardValues(hideDealCode(t, secrets.code), secrets), secrets);
     const out: PaymentResult = { ...r, message: clean(r.message) };
     if (r.page_detail) {
-        out.page_detail = clean(r.page_detail).slice(0, PAGE_DETAIL_MAX);
+        // Cut AFTER cleaning, at a space where there is one (a long address has none: plain cut).
+        const cleaned = clean(r.page_detail);
+        const at = cleaned.length > PAGE_DETAIL_MAX ? cleaned.slice(0, PAGE_DETAIL_MAX + 1).lastIndexOf(" ") : -1;
+        out.page_detail = cleaned.length <= PAGE_DETAIL_MAX ? cleaned : cleaned.slice(0, at > PAGE_DETAIL_MAX / 2 ? at : PAGE_DETAIL_MAX);
     }
     if (r.receipt_id !== undefined) {
         // An "order number" that holds the code is dropped outright, like one that holds the card.
@@ -457,10 +460,14 @@ async function readPageAlerts(page: Page): Promise<string> {
             const st = getComputedStyle(el);
             if (r.width < 1 || r.height < 1 || st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") < 0.1) continue;
             const t = ((el as HTMLElement).innerText || "").replace(/\s+/g, " ").trim();
-            if (t.length >= 8) seen.add(cutAtSpace(t, 200));
+            if (t.length >= 8) seen.add(cutAtSpace(t, 600));
             if (seen.size >= 3) break;
         }
-        return cutAtSpace(Array.from(seen).join(" | "), 300);
+        // Far longer than what is handed back (PAGE_DETAIL_MAX): the short cut is made in
+        // finish(), AFTER card values and deal codes are scrubbed from the whole text. A value
+        // written with spaces ("4242 4242 4242 4242") that sat across an early cut left its
+        // first groups behind, where the scrubbing no longer saw a card number (review, round 4).
+        return cutAtSpace(Array.from(seen).join(" | "), 1500);
     }).catch(() => "");
 }
 
@@ -481,8 +488,11 @@ function cutWords(t: string, max: number): string {
  */
 export function textNewSince(before: string | undefined, now: string): string {
     if (before === undefined) return now;
-    const old = new Set(before.split("\n").map((l) => l.trim()).filter(Boolean));
-    return now.split("\n").map((l) => l.trim()).filter((l) => l && !old.has(l)).join("\n");
+    // Lines are compared with their inner whitespace collapsed: a page that redraws itself may
+    // space the same sentence differently, and that must not make old help text "new".
+    const norm = (l: string) => l.replace(/\s+/g, " ").trim();
+    const old = new Set(before.split("\n").map(norm).filter(Boolean));
+    return now.split("\n").map(norm).filter((l) => l && !old.has(l)).join("\n");
 }
 
 /**
@@ -563,20 +573,25 @@ async function detectPaymentOutcome(
         const movedOff = (() => {
             try { const u = new URL(currentUrl); return (u.origin + u.pathname) !== checkoutPath; } catch { return false; }
         })();
-        const urlSignal = movedOff && SUCCESS_URL_RE.test(currentUrl);
+        // The address is judged by its PATH only. A query string names where the shop would go
+        // next ("?return_url=/thank-you", "?next=confirmation"), not where the buyer is.
+        const urlSignal = movedOff && SUCCESS_URL_RE.test((() => { try { return new URL(currentUrl).pathname; } catch { return ''; } })());
         const textSignal = SUCCESS_TEXT_RE.test(bodyText);
 
-        // Order of judgement (changed in 1.12.4, independent review 27/11/2026). Until then the
-        // page-wide decline words were tested FIRST and on ALL the text: a thank-you page or a
-        // checkout whose help text says "What if my card was declined?" was reported 'declined'
-        // for an order that had gone through — an invitation to pay twice.
-        //   1. The page has MOVED to a confirmation address → confirmed.
-        //   2. The page's own ERROR BANNER says the card did not go through → declined.
-        //   3. Confirmation words on the page → confirmed.
-        //   4. Decline words in text that was NOT on the page before Pay was pressed → declined.
+        // Order of judgement. Until 1.12.4 the page-wide decline words were tested FIRST and on
+        // ALL the text: a thank-you page or a checkout whose help text says "What if my card was
+        // declined?" was reported 'declined' for an order that had gone through — an invitation
+        // to pay twice. 1.12.4 fixed that but let a confirmation ADDRESS win over the page's
+        // error banner: a shop that answers a refusal at /orders/123/payment?error=declined, or
+        // at any address holding "confirmation", was reported 'confirmed' for a declined card —
+        // the token burned, the hold stranded (independent review, round 4; fixed in 1.12.5).
+        //   1. The page's own ERROR BANNER says the card did not go through → declined. A real
+        //      thank-you page does not carry an alert saying the card was refused.
+        //   2. The page has moved to a confirmation address, or says so in words → confirmed.
+        //   3. Decline words in text that was NOT on the page before Pay was pressed → declined.
         //      Help text, FAQs and product notes were there before; a shop's refusal is new.
         const alertDeclined = ALERT_DECLINE_RE.test(alerts) || DECLINE_TEXT_RE.test(alerts);
-        if (!urlSignal && alertDeclined) {
+        if (alertDeclined) {
             return { kind: 'declined', page_said: alerts || undefined };
         }
         if (!urlSignal && !textSignal) {
@@ -1083,6 +1098,10 @@ async function _fillCheckoutFormInner(
         // no_fields on the first real deal order (26/11/2026). Selectors the agent did pass
         // are kept — the preset only fills what is missing.
         let cardFieldsFrom = 'agent hints';
+        // ONE allowance for card frames to appear and load, shared by the two waits below (the
+        // Shopify look-out, then "every attached frame has its page"). They used to run one
+        // after the other with a fresh 8 seconds each (review, round 4).
+        let cardFramesUntil = 0;
         if (!(hints && (hints.card_selector || hints.exp_selector || hints.cvv_selector))) {
             await page.waitForLoadState("load", { timeout: 10_000 }).catch(() => {});
             const hasShopifyCardFrames = () => page.frames().some((f) =>
@@ -1094,8 +1113,8 @@ async function _fillCheckoutFormInner(
             // building them, give them a few seconds.
             let shopifyCardFrames = hasShopifyCardFrames();
             if (!shopifyCardFrames && (/\/checkouts\//.test(page.url()) || await page.$('iframe[name^="card-fields"], [id*="card-fields" i]').catch(() => null))) {
-                const until = Date.now() + 8_000;
-                while (!shopifyCardFrames && Date.now() < until) {
+                cardFramesUntil = Date.now() + CARD_FRAMES_WAIT_MS;
+                while (!shopifyCardFrames && Date.now() < cardFramesUntil) {
                     await page.waitForTimeout(400).catch(() => {});
                     shopifyCardFrames = hasShopifyCardFrames();
                 }
@@ -1122,7 +1141,7 @@ async function _fillCheckoutFormInner(
                 // fail (independent review, 27/11/2026).
                 const attachedCardFrames = () => page.$$eval('iframe', (els, n) =>
                     els.filter((e) => (e.getAttribute('name') || '').includes(n as string)).length, frameName).catch(() => 0);
-                const framesUntil = Date.now() + CARD_FRAMES_WAIT_MS;
+                const framesUntil = cardFramesUntil || Date.now() + CARD_FRAMES_WAIT_MS;
                 for (;;) {
                     const attached = await attachedCardFrames();
                     if (attached > 0 && loadedCardFrames().length >= attached) break;

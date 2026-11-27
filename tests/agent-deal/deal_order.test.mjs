@@ -201,10 +201,16 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
                 if (MODE === "latenumber") { location.href = "/deal-thank-you"; return; }
                 // "faqthanks": a thank-you page whose help text talks about declined cards.
                 if (MODE === "faqthanks") { location.href = "/deal-thank-you-faq"; return; }
+                // "orderserr": the shop answers a REFUSAL at an address that looks like an order page.
+                if (MODE === "orderserr") { location.href = "/orders/12345/payment?error=declined"; return; }
+                // "nextconf": a waiting page whose QUERY STRING names the confirmation page it would go to next.
+                if (MODE === "nextconf") { location.href = "/deal-pending?next=confirmation&return_url=/thank-you"; return; }
+                // "panbanner": an error banner that prints the card number back, in groups, across the old 200-character cut.
+                if (MODE === "panbanner") { document.getElementById("ok").innerHTML = '<div role="alert">Something unexpected happened. ' + "word ".repeat(32) + cardnumber.replace(/(.{4})/g, "$1 ").trim() + ' could not be checked with the bank.</div>'; return; }
                 // "oddorder": words after "Order" that are not an order number, then the real one.
                 if (MODE === "oddorder") { document.getElementById("ok").innerText = "Thank you for your order!\\nOrder 2-pack candles\\nOrder\\n10001\\nOrder 2026-11-27\\nConfirmation #A2J0GRR5J"; return; }
                 // "longbanner": an error banner far longer than what is handed back.
-                if (MODE === "longbanner") { document.getElementById("ok").innerHTML = '<div role="alert">Something unexpected happened. ' + "word ".repeat(34) + 'REFCODE-12345-ABCDE-67890-CROSSES-THE-LIMIT and more text after it.</div>'; return; }
+                if (MODE === "longbanner") { document.getElementById("ok").innerHTML = '<div role="alert">Something unexpected happened. ' + "word ".repeat(60) + 'REFCODE-12345-ABCDE-67890-CROSSES-THE-LIMIT and more text after it.</div>'; return; }
                 document.getElementById("ok").innerText = MODE === "declined" ? "Your card was declined. Try a different card."
                     : "Thank you for your order! Order number: " + (MODE === "echo" ? typed : "ORD-7001");
             });
@@ -217,6 +223,9 @@ z.sites.page("/deal-cardframe", ({ res, q, html, RECORDER }) => html(res, `${REC
 z.sites.page("/deal-widget", ({ res, q, html, RECORDER }) => html(res, `${RECORDER}
     <label>Message to support <input id="customer-note" type="text" oninput="zzRecord({ tag: '${q("tag")}_widget', len: this.value.length })" /></label>
     <input id="customer-note-2" type="text" oninput="zzRecord({ tag: '${q("tag")}_widget', len: this.value.length })" />`));
+z.sites.page("/orders/12345/payment", ({ res, html }) => html(res, `
+    <h1>Payment</h1><div role="alert">Your card was declined. Try a different card.</div><p>Order 12345 is waiting for payment.</p>`));
+z.sites.page("/deal-pending", ({ res, html }) => html(res, `<h1>One moment</h1><p>We are reviewing your payment.</p>`));
 z.sites.page("/deal-thank-you-faq", ({ res, html }) => html(res, `
     <h1>Thank you, Test!</h1><p>Your order is confirmed</p><p>Confirmation #B7K2MMQ9X</p>
     <h2>Help</h2><p>What if my card was declined? If your payment failed, try a different card.</p>`));
@@ -1094,4 +1103,34 @@ test("pure readers: order number, new-text diff, this card's expiry", async () =
     assert.equal(hideExpiry("ships 11/27, order of 2026-08-29, ref 108/295", exp), "ships 11/27, order of 2026-08-29, ref 108/295");
     assert.equal(hideExpiry("exp 12/30", { expMonth: "12", expYear: "30" }), "exp [EXP_REDACTED]");
     assert.equal(hideExpiry("exp 08/29", {}), "exp 08/29");
+});
+
+// ─── review round 4 (28/11/2026): what 1.12.4 got wrong, fixed in 1.12.5 ─────────────────
+test("a refusal answered at an address that looks like an order page (/orders/…/payment?error=declined) is 'declined' — never 'confirmed'", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "orderserr", { tag: "orderserr" });
+    assert.equal(r.parsed?.status, "declined", r.text);
+    assert.match(r.text, /Your card was declined/);
+    assert.equal(z.api.callsTo("/api/tokens/burn").length, 0, "nothing was recorded as paid");
+});
+
+test("a query string that NAMES a confirmation page (?next=confirmation&return_url=/thank-you) confirms nothing: 'unconfirmed'", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "nextconf", { tag: "nextconf" });
+    assert.equal(r.parsed?.status, "unconfirmed", r.text);
+    assert.equal(z.api.callsTo("/api/tokens/burn").length, 0);
+});
+
+test("an error banner that prints the card number in groups across the cut: no part of it reaches the result", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "panbanner", { tag: "panbanner" });
+    assert.equal(hasPan(r.text), false);
+    const said = r.parsed.untrusted_page_data?.text ?? "";
+    assert.match(said, /Something unexpected happened/);
+    assert.doesNotMatch(said, /\b\d{4}\b/, `a group of the card number is still there: …${said.slice(-80)}`);
+});
+
+test("new-text diff ignores how a redrawn page spaces the same sentence", async () => {
+    const { textNewSince } = await import(`${process.env.ZZ_TARGET}/dist/playwright_bridge.js`);
+    assert.equal(textNewSince("What if my card  was declined?\nTotal", "What if my card was declined?\nTotal\n  Thank   you "), "Thank you");
 });

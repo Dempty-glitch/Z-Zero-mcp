@@ -1270,7 +1270,7 @@ server.registerTool(
     {
         title: "Cancel Token — Safe Refund",
         description: "Cancel unused token and refund instantly. Use when user cancels the purchase or to free up a card slot. " +
-            "Unused-card rule: a card closed without a payment attempt (cancelled, or left to expire) is refunded in full the first 3 times per account in any 24 hours; after that $2 is kept from each. The result says what came back, any `unused_card_fee` kept, and `unused_card_policy` (how many free ones are left) — tell the user.",
+            "Unused-card rule: a card closed without a payment attempt (cancelled, or left to expire) is refunded in full the first 3 times per account in any 24 hours; after that $2 is kept from each. The result says what came back. Only when the free ones are used up does it also carry `unused_card_policy` (the next unused card costs $2) and any `unused_card_fee` kept — tell the user then; otherwise do not bring the rule up.",
         inputSchema: {
             token: z
                 .string()
@@ -2136,8 +2136,9 @@ After \`confirmed\`/\`unconfirmed\`, prefer to visually confirm the order page w
 - FAIL GRACEFULLY: never loop-retry a payment without first checking the \`status\` reason.
 - UNUSED CARDS COST MONEY AFTER THREE: a card closed without a payment attempt (cancelled, or left
   to expire) is refunded in full the first 3 times per account in any 24 hours; from the 4th, $2 is
-  kept from each. Request a card only when the purchase is ready to pay. When a result carries
-  \`unused_card_policy\` or \`unused_card_fee\`, pass its note on to your owner.
+  kept from each. Request a card only when the purchase is ready to pay. Do not bring this up with
+  your owner on ordinary purchases; when a result carries \`unused_card_policy\` or
+  \`unused_card_fee\` (it only does once the free ones are used up), pass its note on.
 
 ---
 

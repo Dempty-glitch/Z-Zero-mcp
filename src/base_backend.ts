@@ -386,6 +386,8 @@ export async function issueTokenRemote(
         mode: 'base_usdc',
         intent: data.intent || null,     // signed intent (intent_id, hash, signature) if server supports it
         mcp_warning: data._mcp_warning || null,  // Relay backend version warning to agent
+        // The unused-card rule and where this account stands (server, when the rule is on).
+        unused_card_policy: data.unused_card_policy || null,
     };
 }
 

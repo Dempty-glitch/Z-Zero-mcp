@@ -523,6 +523,8 @@ server.registerTool(
                             instructions: token.deal
                                 ? "Use this token with execute_payment within 1 hour. Pass actual_amount = the total the page shows now (before the discount). If the cart, shipping or total changed since you asked for this card, do NOT pay — call cancel_payment_token and request a new one."
                                 : "Use this token with execute_payment within 1 hour. IMPORTANT: If the actual checkout price is HIGHER than the token amount, do NOT proceed — call cancel_payment_token first and request a new token with the correct amount.",
+                            // Server-stated fee rule for cards closed unused: pass the note on to the owner.
+                            ...(token.unused_card_policy ? { unused_card_policy: token.unused_card_policy } : {}),
                             ...(token.mcp_warning ? { _mcp_warning: token.mcp_warning } : {}),
                         },
                         null,
@@ -1267,7 +1269,8 @@ server.registerTool(
     "cancel_payment_token",
     {
         title: "Cancel Token — Safe Refund",
-        description: "Cancel unused token and refund instantly. Use when user cancels the purchase or to free up a card slot.",
+        description: "Cancel unused token and refund instantly. Use when user cancels the purchase or to free up a card slot. " +
+            "Unused-card rule: a card closed without a payment attempt (cancelled, or left to expire) is refunded in full the first 3 times per account in any 24 hours; after that $2 is kept from each. The result says what came back, any `unused_card_fee` kept, and `unused_card_policy` (how many free ones are left) — tell the user.",
         inputSchema: {
             token: z
                 .string()
@@ -1306,8 +1309,12 @@ server.registerTool(
                         {
                             cancelled: true,
                             refunded_amount: result.refunded_amount,
+                            ...(result.unused_card_fee ? { unused_card_fee: result.unused_card_fee } : {}),
                             reason,
-                            message: `Token cancelled. $${result.refunded_amount} has been returned to the wallet. You may request a new token with the correct amount.`,
+                            message: `Token cancelled. $${result.refunded_amount} has been returned to the wallet.`
+                                + (result.unused_card_fee ? ` An unused-card fee of $${result.unused_card_fee} was kept — tell the user.` : "")
+                                + " You may request a new token with the correct amount.",
+                            ...(result.unused_card_policy ? { unused_card_policy: result.unused_card_policy } : {}),
                         },
                         null,
                         2
@@ -2127,6 +2134,10 @@ After \`confirmed\`/\`unconfirmed\`, prefer to visually confirm the order page w
 - PRICE MISMATCH: if the actual total > token amount → \`cancel_payment_token\` then
   \`request_human_approval\` for a new amount. (execute_payment also auto-blocks overcharges when you pass actual_amount.)
 - FAIL GRACEFULLY: never loop-retry a payment without first checking the \`status\` reason.
+- UNUSED CARDS COST MONEY AFTER THREE: a card closed without a payment attempt (cancelled, or left
+  to expire) is refunded in full the first 3 times per account in any 24 hours; from the 4th, $2 is
+  kept from each. Request a card only when the purchase is ready to pay. When a result carries
+  \`unused_card_policy\` or \`unused_card_fee\`, pass its note on to your owner.
 
 ---
 

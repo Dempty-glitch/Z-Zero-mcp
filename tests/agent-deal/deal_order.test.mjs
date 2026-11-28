@@ -19,6 +19,8 @@ import crypto from "node:crypto";
 import { boot, hasPan } from "../audit-wave-m/harness/boot.mjs";
 import { seedToken } from "../audit-wave-m/harness/fake-api.mjs";
 
+// The pause between two asks to the card issuer (lib/issuer-check.ts), read when the MCP loads.
+process.env.ZZ_ISSUER_PAUSE_MS = "40";
 const z = await boot();
 test.after(() => z.close());
 
@@ -1431,4 +1433,163 @@ test("a thank-you page with a refusal toast parked OFF-SCREEN (not faded): on a 
     const r = await pay(plain(), "thanksparked", { tag: "thanksparked" });
     assert.equal(r.parsed?.status, "confirmed", r.text);
     assert.equal(r.parsed.receipt_id, "D3R8KKV7M");
+});
+
+// ─── the card issuer is asked when the page did not confirm (28/11/2026) ──────────────────
+// Three real refusals that day came back 'unconfirmed' with no page text, while the issuer
+// had refused each one within seconds and said why. The fake server below answers
+// /api/tokens/issuer-status the way the real route does.
+const LIMIT_REASON = "The shop asked the card for $7.00; the card was issued for $1.00. The charge is over the card's limit.";
+const issuerDeclined = (extra = {}) => ({ token_status: "ACTIVE", issuer: { verdict: "declined", held: 0, captured: 0, declined_attempts: 1,
+    decline: { asked_amount: 7, currency: "USD", reason_code: "LIMIT_EXCEEDED", reason: LIMIT_REASON, reason_known: true, at: new Date().toISOString(), ...extra } } });
+const issuerPlain = (verdict, held = 0) => ({ token_status: "ACTIVE", issuer: { verdict, held, captured: 0, declined_attempts: 0, decline: null } });
+const issuerAsks = () => z.api.callsTo("/api/tokens/issuer-status");
+async function withIssuer(answers, run) {
+    const queue = Array.isArray(answers) ? [...answers] : null;
+    z.api.route("POST /api/tokens/issuer-status", () => {
+        const a = queue ? (queue.length > 1 ? queue.shift() : queue[0]) : answers;
+        return Array.isArray(a) ? a : [200, a];
+    });
+    try { return await run(); } finally { z.api.state.routes.delete("POST /api/tokens/issuer-status"); }
+}
+
+test("issuer: the page says nothing after Pay, the issuer refused → 'declined', with the issuer's reason; nothing is burned or cancelled", async () => {
+    z.api.reset(); z.sites.reset();
+    const token = plain();
+    const r = await withIssuer(issuerDeclined(), () => pay(token, "silent", { tag: "iss_declined" }));
+    assert.equal(r.parsed?.status, "declined", r.text);
+    assert.deepEqual(r.parsed.decline, { seen_by: "card_issuer", reason: LIMIT_REASON, reason_code: "LIMIT_EXCEEDED", reason_known: true, shop_asked_for: 7 });
+    assert.equal(r.parsed.card_issuer.verdict, "declined");
+    assert.match(r.parsed.message, /card issuer refused the charge/);
+    assert.equal(r.parsed.token_status, "ACTIVE");
+    assert.match(r.parsed.note, /declined and why/);
+    assert.equal(issuerAsks().length, 1, "a definite answer is not asked for twice");
+    assert.equal(z.api.callsTo("/api/tokens/burn").length + z.api.callsTo("/api/tokens/cancel").length, 0);
+    assert.ok(!hasPan(r.text));
+});
+
+test("issuer: refused but no reason yet → still 'declined', and the reason reads 'Being updated'", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withIssuer(issuerDeclined({ reason_code: null, reason: "Being updated — the card issuer has not reported a reason yet.", reason_known: false }),
+        () => pay(plain(), "silent", { tag: "iss_noreason" }));
+    assert.equal(r.parsed?.status, "declined", r.text);
+    assert.equal(r.parsed.decline.reason_known, false);
+    assert.match(r.parsed.decline.reason, /^Being updated/);
+    assert.match(r.parsed.message, /Reason: being updated\./);
+});
+
+test("issuer: nothing seen at first, refused on the second ask → 'declined' (the issuer can lag a moment)", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withIssuer([issuerPlain("nothing_seen"), issuerDeclined()], () => pay(plain(), "silent", { tag: "iss_lag" }));
+    assert.equal(r.parsed?.status, "declined", r.text);
+    assert.equal(issuerAsks().length, 2);
+});
+
+test("issuer: the page says nothing and the issuer HOLDS money → stays 'unconfirmed', told not to cancel or pay again", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withIssuer(issuerPlain("charged", 7), () => pay(plain(), "silent", { tag: "iss_held" }));
+    assert.equal(r.parsed?.status, "unconfirmed", r.text);
+    assert.deepEqual([r.parsed.card_issuer.verdict, r.parsed.card_issuer.held], ["charged", 7]);
+    assert.match(r.parsed.note, /Do NOT cancel the card and do NOT pay again/);
+    assert.equal(r.parsed.decline, undefined);
+    assert.equal(z.api.callsTo("/api/tokens/burn").length, 0, "a hold at the issuer is not an order number: nothing is recorded as paid");
+});
+
+test("issuer: the page says nothing and the issuer has seen nothing after every ask → 'unconfirmed', and it says so", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withIssuer(issuerPlain("nothing_seen"), () => pay(plain(), "silent", { tag: "iss_nothing" }));
+    assert.equal(r.parsed?.status, "unconfirmed", r.text);
+    assert.equal(r.parsed.card_issuer.verdict, "nothing_seen");
+    assert.equal(issuerAsks().length, 3);
+});
+
+test("issuer: the page reads a refusal and the issuer agrees → 'declined', the page's words AND the issuer's reason both come back", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withIssuer(issuerDeclined(), () => pay(plain(), "declined", { tag: "iss_both" }));
+    assert.equal(r.parsed?.status, "declined", r.text);
+    assert.equal(r.parsed.decline.seen_by, "card_issuer");
+    assert.equal(r.parsed.decline.reason, LIMIT_REASON);
+    assert.match(r.text, /Your card was declined/);
+});
+
+test("issuer: the page reads a refusal the issuer never saw (the shop refused it itself) → 'declined', reason 'Being updated'", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withIssuer(issuerPlain("nothing_seen"), () => pay(plain(), "declined", { tag: "iss_shoponly" }));
+    assert.equal(r.parsed?.status, "declined", r.text);
+    assert.deepEqual([r.parsed.decline.seen_by, r.parsed.decline.reason_known], ["shop_page", false]);
+    assert.match(r.parsed.decline.reason, /^Being updated/);
+    assert.equal(issuerAsks().length, 2);
+});
+
+test("issuer: the page reads a refusal but the issuer HOLDS money → 'unconfirmed' — never 'nothing was charged'", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withIssuer(issuerPlain("charged", 7), () => pay(plain(), "declined", { tag: "iss_conflict" }));
+    assert.equal(r.parsed?.status, "unconfirmed", r.text);
+    assert.match(r.parsed.message, /an order may exist/);
+    assert.doesNotMatch(r.parsed.note, /nothing was charged/);
+});
+
+test("issuer: a server that does not have the route (older deployment) changes nothing — the page's reading stands, asked once", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "silent", { tag: "iss_oldserver" });
+    assert.equal(r.parsed?.status, "unconfirmed", r.text);
+    assert.equal(r.parsed.card_issuer, undefined);
+    assert.equal(issuerAsks().length, 1);
+});
+
+test("issuer: an answer that is not the route's shape is ignored (no verdict taken from a stray field)", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withIssuer({ issuer: { verdict: "confirmed", held: 7 } }, () => pay(plain(), "silent", { tag: "iss_badshape" }));
+    assert.equal(r.parsed?.status, "unconfirmed", r.text);
+    assert.equal(r.parsed.card_issuer, undefined);
+});
+
+test("issuer: a confirmed payment never asks the issuer", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withIssuer(issuerDeclined(), () => pay(plain(), "ok", { tag: "iss_confirmed" }));
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+    assert.equal(issuerAsks().length, 0);
+});
+
+test("issuer + deal order: unconfirmed on the page, refused at the issuer → the order's code is released (no order can exist)", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withIssuer(issuerDeclined(), () => pay(dealToken(), "silent", { tag: "iss_dealdeclined" }));
+    assert.equal(r.parsed?.status, "declined", r.text);
+    assert.equal(releases().length, 1, "the server was asked to delete the code");
+    noCodeIn(r.text);
+});
+
+test("issuer + deal order: refusal on the page, money held at the issuer → the code is NOT released (an order may exist)", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withIssuer(issuerPlain("charged", 6.4), () => pay(dealToken(), "declined", { tag: "iss_dealheld" }));
+    assert.equal(r.parsed?.status, "unconfirmed", r.text);
+    assert.equal(releases().length, 0);
+    noCodeIn(r.text);
+});
+
+test("issuer + auto_pay: page silent, issuer refused → DECLINED, the fresh card is cancelled, and the reason is in the answer", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withIssuer(issuerDeclined(), () => autoPay("silent", "ap_iss_declined"));
+    assert.equal(r.parsed?.status, "DECLINED", r.text);
+    assert.equal(r.parsed.token_status, "CANCELLED");
+    assert.equal(r.parsed.decline.reason, LIMIT_REASON);
+    assert.equal(z.api.callsTo("/api/tokens/cancel").length, 1);
+});
+
+test("issuer + auto_pay: page reads a refusal, issuer HOLDS money → UNCONFIRMED, the card is kept (not cancelled)", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withIssuer(issuerPlain("charged", 7), () => autoPay("declined", "ap_iss_held"));
+    assert.equal(r.parsed?.status, "UNCONFIRMED", r.text);
+    assert.equal(r.parsed.token_status, "ACTIVE");
+    assert.equal(z.api.callsTo("/api/tokens/cancel").length, 0);
+});
+
+test("issuer: a refusal from an EARLIER attempt on the same card does not decide this one — 'unconfirmed', asked again each time", async () => {
+    z.api.reset(); z.sites.reset();
+    const earlier = new Date(Date.now() - 10 * 60_000).toISOString();
+    const r = await withIssuer(issuerDeclined({ at: earlier }), () => pay(plain(), "silent", { tag: "iss_earlier" }));
+    assert.equal(r.parsed?.status, "unconfirmed", r.text);
+    assert.equal(r.parsed.decline, undefined);
+    assert.match(r.parsed.card_issuer.meaning, /EARLIER attempt/);
+    assert.equal(issuerAsks().length, 3);
 });

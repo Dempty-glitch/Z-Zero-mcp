@@ -573,6 +573,16 @@ export async function cancelTokenRemote(token: string): Promise<any> {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
+// Issuer status: what the card issuer says happened on this token's card.
+// Read-only on the server. Returns the raw answer (lib/issuer-check.ts parses it);
+// an older server answers 404 and the caller simply gets nothing to act on.
+// ──────────────────────────────────────────────────────────────────────────────
+
+export async function getIssuerStatusRemote(token: string): Promise<any> {
+    return apiRequest('/api/tokens/issuer-status', 'POST', { token });
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
 // Refund Underspend: Logged only (full refund logic handled in burnTokenRemote)
 // ──────────────────────────────────────────────────────────────────────────────
 

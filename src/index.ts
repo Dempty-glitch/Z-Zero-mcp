@@ -853,14 +853,18 @@ server.registerTool(
                     page_shows: z
                         .string()
                         .min(1)
-                        .describe("What is ACTUALLY on the page in front of you right now — item, variant, quantity, final total. Describe it, do not summarise it as 'looks right'."),
+                        // The last sentence: this text goes into the signed receipt, which anyone with the
+                        // link can open. A real receipt (26/11/2026) carried the recipient's name and
+                        // street because the agent described the delivery in full. The dashboard masks it
+                        // when showing a receipt; this keeps it from being written in the first place.
+                        .describe("What is ACTUALLY on the page in front of you right now — item, variant, quantity, price and final total. Describe it, do not summarise it as 'looks right'. About the delivery, say only whether it matches what your owner gave you — never the recipient's name, street, email or phone: this text is signed into a receipt anyone with the link can open."),
                     decision: z
                         .enum(["go", "pause"])
                         .describe("go = pay it. pause = something is off; nothing is charged, the card is not typed in, the money stays put and you tell your owner."),
                     why: z
                         .string()
                         .optional()
-                        .describe("Required when you pause: what did not line up."),
+                        .describe("Required when you pause: what did not line up. Same rule as page_shows: no recipient name, street, email or phone."),
                 })
                 .optional()
                 .describe("Your answer to the purpose check. Omit it on the first call — this tool will hand you the owner's locked criteria to read, then you call again with this."),

@@ -257,7 +257,7 @@ export async function extractCheckoutTotalStrict(page: Page, selector?: string):
         ];
         for (const k of known) for (const el of Array.from(document.querySelectorAll(k))) if (visible(el)) out.push({ kind: "known", text: liveText(el) });
         // Rows whose own text starts with "total": the row, not a box that also holds other rows.
-        const START = /^(?:(?:order|grand|estimated|payment|final)\s+)?total\b(?!\s*(?:savings?|saved|discounts?|tax(?:es)?|items?|quantity|qty|weight|shipping|points|refund))|^(?:amount due|total due|you pay|to pay)\b/i;
+        const START = /^(?:(?:order|grand|estimated|payment|final)\s+)?total\b(?!\s*(?:before\b|excl|savings?|saved|discounts?|tax(?:es)?|items?|quantity|qty|weight|shipping|points|refund))|^(?:amount due|total due|you pay|to pay)\b/i;
         for (const el of Array.from(document.querySelectorAll("body *"))) {
             if (el.children.length > 6 || !visible(el)) continue;
             const t = liveText(el);

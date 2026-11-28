@@ -109,6 +109,7 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
     return html(res, `${RECORDER}
         <h1>Checkout</h1>
         <p>Floating Cloth Candle, Set of 2 × 1</p>
+        ${mode === "beforetax" ? '<div role="row"><span>Total before tax</span> <strong>$6.50</strong></div>' : ""}
         ${mode === "shopsummary" ? '<!-- as on a real Shopify checkout: this block comes BEFORE the Total row --><section><div><span>Cost summary</span> <span>Item</span> <span>Value</span> <span>Subtotal $2.00 Shipping $5.00 Total USD $7.00</span></div></section>' : ""}
         <div role="table">
           <div role="row"><span>Subtotal</span> <span id="sub">$2.00</span></div>
@@ -123,6 +124,7 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
         ${mode === "fixedtoast" ? '<div role="alert" style="position:fixed;top:0;left:0;height:60px;transform:translateY(-100%)">Your card was declined. Try a different card.</div>' : ""}
         ${mode.startsWith("fixed") ? '<div style="height:2500px"></div>' : ""}
         ${["srdecline", "sronly"].includes(mode) ? '<div id="live" role="alert" aria-live="assertive" style="position:absolute;left:-9999px;top:0;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)"></div>' : ""}
+        ${mode === "innerhidden" ? '<div role="alert" style="padding:4px"><span style="display:none">Your card was declined. Try a different card.</span></div>' : ""}
         ${mode === "srtotal" ? '<div role="row" style="position:absolute;left:-9999px;top:0"><span>Total</span> <strong>$1.00</strong></div>' : ""}
         ${mode.startsWith("faq") ? '<section><h3>Need help?</h3><p>What if my card was declined? Payment failed before? Try a different card.</p></section>' : ""}
         ${mode === "widget" ? `<iframe name="support-frame" src="/deal-widget?tag=${tag}" width="300" height="60"></iframe>` : ""}
@@ -219,6 +221,16 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
                     if (MODE !== "sronly") document.getElementById("ok").innerHTML = '<div class="pay-msg">' + said + "</div>";
                     return;
                 }
+                // "thankstoast": the thank-you page carries a refusal toast that is waiting, faded out.
+                if (MODE === "thankstoast") { location.href = "/deal-thank-you-toast"; return; }
+                // "thanksparked": the same, but the waiting toast is parked off-screen instead of faded out.
+                if (MODE === "thanksparked") { location.href = "/deal-thank-you-parked"; return; }
+                // "altlink": a processing screen that offers "Use a different payment method" as a LINK, then confirms.
+                if (MODE === "altlink") {
+                    document.getElementById("ok").innerHTML = '<p>Checking with your bank.</p><a href="#">Use a different payment method</a>';
+                    setTimeout(() => { document.getElementById("ok").innerText = "Thank you for your order! Order number: ORD-7001"; }, 3000);
+                    return;
+                }
                 if (MODE === "orderserr") { location.href = "/orders/12345/payment?error=declined"; return; }
                 // "nextconf": a waiting page whose QUERY STRING names the confirmation page it would go to next.
                 if (MODE === "nextconf") { location.href = "/deal-pending?next=confirmation&return_url=/thank-you"; return; }
@@ -243,6 +255,12 @@ z.sites.page("/deal-widget", ({ res, q, html, RECORDER }) => html(res, `${RECORD
 z.sites.page("/orders/12345/payment", ({ res, html }) => html(res, `
     <h1>Payment</h1><div role="alert">Your card was declined. Try a different card.</div><p>Order 12345 is waiting for payment.</p>`));
 z.sites.page("/deal-pending", ({ res, html }) => html(res, `<h1>One moment</h1><p>We are reviewing your payment.</p>`));
+z.sites.page("/deal-thank-you-parked", ({ res, html }) => html(res, `
+    <div role="alert" style="position:absolute;left:-9999px;top:0">Your card was declined. Try a different card.</div>
+    <h1>Thank you, Test!</h1><p>Your order is confirmed</p><p>Confirmation #D3R8KKV7M</p>`));
+z.sites.page("/deal-thank-you-toast", ({ res, html }) => html(res, `
+    <div style="opacity:0"><div role="alert">Your card was declined. Try a different card.</div></div>
+    <h1>Thank you, Test!</h1><p>Your order is confirmed</p><p>Confirmation #C9T4WWL2P</p>`));
 z.sites.page("/deal-thank-you-faq", ({ res, html }) => html(res, `
     <h1>Thank you, Test!</h1><p>Your order is confirmed</p><p>Confirmation #B7K2MMQ9X</p>
     <h2>Help</h2><p>What if my card was declined? If your payment failed, try a different card.</p>`));
@@ -1350,4 +1368,38 @@ test("auto_pay: a summary block that lists Subtotal, Shipping and Total in one l
     z.api.reset(); z.sites.reset();
     const r = await autoPay("shopsummary", "ap_summary");
     assert.deepEqual([r.parsed?.status, r.parsed.detected_price, r.parsed.authorized_amount], ["SUCCESS", 7, 7.14], r.text);
+});
+
+// ─── review round 8 (28/11/2026): three false 'declined' the first 1.12.8 opened, caught before release ──
+test("an alert box that is visible but whose WORDS are display:none says nothing: the paid order is 'confirmed'", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "innerhidden", { tag: "innerhidden" });
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+});
+
+test("a thank-you page that carries a faded-out refusal toast: the page is new, the toast is not what it says — 'confirmed'", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "thankstoast", { tag: "thankstoast" });
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+    assert.equal(r.parsed.receipt_id, "C9T4WWL2P");
+});
+
+test("a processing screen with a 'Use a different payment method' LINK is not a refusal: the order that follows is 'confirmed'", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "altlink", { tag: "altlink" });
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+    assert.equal(r.parsed.receipt_id, "ORD-7001");
+});
+
+test("auto_pay: 'Total before tax $6.50' above 'Total $7.00' — the card is sized from the total, not the pre-tax line", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await autoPay("beforetax", "ap_beforetax");
+    assert.deepEqual([r.parsed?.status, r.parsed.detected_price, r.parsed.authorized_amount], ["SUCCESS", 7, 7.14], r.text);
+});
+
+test("a thank-you page with a refusal toast parked OFF-SCREEN (not faded): on a page that confirms the order, only alerts a person can see count", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "thanksparked", { tag: "thanksparked" });
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+    assert.equal(r.parsed.receipt_id, "D3R8KKV7M");
 });

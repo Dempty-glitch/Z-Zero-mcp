@@ -488,7 +488,10 @@ async function readPageAlerts(page: Page, before?: string[]): Promise<string> {
         const docH = Math.max(document.documentElement.scrollHeight, window.innerHeight);
         for (const el of Array.from(document.querySelectorAll('[role="alert"], [aria-live="assertive"], [role="status"][aria-live], [class*="error" i][class*="banner" i], [class*="notice" i][class*="error" i]'))) {
             const r = el.getBoundingClientRect();
-            const t = ((el as HTMLElement).innerText || (el.textContent ?? "")).replace(/\s+/g, " ").trim();
+            // innerText ONLY: it leaves out what the page does not render. textContent as a
+            // fallback read the words of a display:none child inside a visible, empty alert box
+            // (review round 8). A clipped 1px live region still has its innerText.
+            const t = ((el as HTMLElement).innerText || "").replace(/\s+/g, " ").trim();
             if (t.length < 8) continue;
             let opacity = 1, hidden = false, fixed = false;
             for (let n: Element | null = el; n; n = n.parentElement) {
@@ -497,14 +500,16 @@ async function readPageAlerts(page: Page, before?: string[]): Promise<string> {
                 opacity *= parseFloat(s.opacity || "1");
                 if (s.position === "fixed") fixed = true;
             }
-            // display:none / visibility:hidden is announced to nobody: never read.
-            if (hidden) continue;
+            // display:none / visibility:hidden is announced to nobody, and a faded-out box is a
+            // toast that is waiting, not speaking: never read, new or not. (A screen-reader
+            // live region is clipped and parked off-screen; it is not made transparent.)
+            if (hidden || opacity < 0.1) continue;
             // New since Pay was pressed → the shop is saying it NOW, seen or only announced.
             if (known && !known.includes(t)) { seen.add(cutAtSpace(t, 600)); if (seen.size >= 3) break; continue; }
             // Otherwise it must be something a person can actually see: not parked off-screen,
             // and not inside a parent that is faded out (a toast kept in the page until it is
             // needed sits like that; its text is not what the shop is saying now).
-            if (r.width < 1 || r.height < 1 || opacity < 0.1) continue;
+            if (r.width < 1 || r.height < 1) continue;
             // Where it is. An element pinned to the window (position: fixed, itself or a parent)
             // is judged against the WINDOW: a toast waiting above the top edge
             // (top: 0; transform: translateY(-100%)) is at -60px however far the page has been
@@ -539,7 +544,7 @@ async function readAlertTextsRaw(page: Page): Promise<string[]> {
                 if (s.display === "none" || s.visibility === "hidden") { hidden = true; break; }
             }
             if (hidden) continue;
-            const t = ((el as HTMLElement).innerText || (el.textContent ?? "")).replace(/\s+/g, " ").trim();
+            const t = ((el as HTMLElement).innerText || "").replace(/\s+/g, " ").trim();
             if (t.length >= 8) out.push(t);
         }
         return out;
@@ -550,7 +555,14 @@ type OutcomeKind = 'confirmed' | 'declined' | 'unconfirmed';
 
 /** The whole line a decline phrase sits on (readableText puts one text node per line). */
 const DECLINE_LINE_RE = new RegExp(`[^\\n]*(?:${DECLINE_TEXT_RE.source})[^\\n]*`, "i");
-const ALERT_LINE_RE = new RegExp(`[^\\n]*(?:${ALERT_DECLINE_RE.source})[^\\n]*`, "i");
+// For PAGE TEXT (not alert elements): the same phrases, except that "use a different payment
+// method / card" must follow "try again". On its own it is also a LINK on processing and
+// 3-D Secure screens ("Use a different payment method"), which made an order still on its
+// way read as refused (review round 8). Shopify's refusal says "Try again or use a …".
+const ALERT_PHRASE_OPTIONAL = "(?:try again or )?use a";
+if (!ALERT_DECLINE_RE.source.includes(ALERT_PHRASE_OPTIONAL)) throw new Error("ALERT_DECLINE_RE changed: update FRESH_REFUSAL_RE");
+const FRESH_REFUSAL_RE = new RegExp(ALERT_DECLINE_RE.source.replace(ALERT_PHRASE_OPTIONAL, "try again,? (?:or |and )?use a"), "i");
+const ALERT_LINE_RE = new RegExp(`[^\\n]*(?:${FRESH_REFUSAL_RE.source})[^\\n]*`, "i");
 function cutWords(t: string, max: number): string {
     const s = t.replace(/\s+/g, " ").trim();
     if (s.length <= max) return s;
@@ -645,7 +657,6 @@ async function detectPaymentOutcome(
             continue;
         }
 
-        const alerts = await readPageAlerts(page, alertsBeforePay.get(page));
         const movedOff = (() => {
             try { const u = new URL(currentUrl); return (u.origin + u.pathname) !== checkoutPath; } catch { return false; }
         })();
@@ -653,6 +664,14 @@ async function detectPaymentOutcome(
         // next ("?return_url=/thank-you", "?next=confirmation"), not where the buyer is.
         const urlSignal = movedOff && SUCCESS_URL_RE.test((() => { try { return new URL(currentUrl).pathname; } catch { return ''; } })());
         const textSignal = SUCCESS_TEXT_RE.test(bodyText);
+        // "New since Pay" lets an unseen live region speak — but only while nothing on the page
+        // says the order went through. A page that shows a confirmation (its address or its
+        // words) is a different page from the one Pay was pressed on: every alert it carries is
+        // "new", including a refusal toast parked out of sight in its layout. There, only an
+        // alert a person can see counts (review round 8). Not keyed on the address having
+        // changed: a Shopify checkout changes address between the cart link, the payment page
+        // and its own "processing" step without ever leaving the checkout.
+        const alerts = await readPageAlerts(page, urlSignal || textSignal ? undefined : alertsBeforePay.get(page));
 
         // Order of judgement. Until 1.12.4 the page-wide decline words were tested FIRST and on
         // ALL the text: a thank-you page or a checkout whose help text says "What if my card was
@@ -677,7 +696,7 @@ async function detectPaymentOutcome(
             // different payment method") also count in text that is NEW since Pay, whatever
             // element holds it: a visible refusal box need not be marked as an alert. Only with
             // a snapshot — without one "new" means everything, and those words are too common.
-            const freshRefusal = DECLINE_TEXT_RE.test(fresh) || (before !== undefined && ALERT_DECLINE_RE.test(fresh));
+            const freshRefusal = DECLINE_TEXT_RE.test(fresh) || (before !== undefined && FRESH_REFUSAL_RE.test(fresh));
             if (freshRefusal) {
                 const line = fresh.match(DECLINE_LINE_RE)?.[0] ?? fresh.match(ALERT_LINE_RE)?.[0] ?? '';
                 return { kind: 'declined', page_said: alerts || cutWords(line, 200) || undefined };

@@ -1299,3 +1299,15 @@ test("auto_pay: the refund is held AND a fee was kept → the message says both"
     const r = await withCancel([200, { success: true, refunded_amount: 5.14, tx_hash: null, unused_card_fee: 2 }], () => autoPay("declined", "ap_held_fee"));
     assert.match(r.parsed.message, /refund has NOT been sent yet.*unused-card fee of \$2 was kept/, r.text);
 });
+
+// ─── first real-money run of auto_pay_checkout (28/11/2026) ───────────────────────────────
+test("auto_pay: a checkout link longer than 200 characters — the card is requested for the store's HOST, never the whole link", async () => {
+    z.api.reset(); z.sites.reset();
+    const longLink = `${page("ok", "ap_long")}&key=${"k".repeat(160)}&checkout%5Bshipping_address%5D%5Bcity%5D=Denver`;
+    assert.ok(longLink.length > 200);
+    const r = await z.call("auto_pay_checkout", { checkout_url: longLink, card_alias: "Card_01", max_amount: 10 });
+    const sent = z.api.callsTo("/api/tokens/issue")[0].body.merchant;
+    assert.equal(sent, SHOP, "the host alone");
+    assert.ok(sent.length <= 200);
+    assert.equal(r.parsed?.status, "SUCCESS", r.text);
+});

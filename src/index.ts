@@ -1725,7 +1725,12 @@ server.registerTool(
             }
 
             // STEP 2: issue the card (limit = issueAmount ≤ max_amount ≤ $50).
-            const token = await issueTokenRemote(card_alias, issueAmount, checkout_url);
+            // The card is locked to the store's HOST, so the host is what is sent — not the whole
+            // checkout link. The server takes at most 200 characters there, and a real Shopify
+            // checkout link (cart key + prefilled address) is longer: the first real-money run of
+            // this tool (28/11/2026) stopped right here with "merchant must be … max 200 chars".
+            const merchantHost = (() => { try { return new URL(checkout_url).hostname; } catch { return checkout_url; } })();
+            const token = await issueTokenRemote(card_alias, issueAmount, merchantHost);
             if (token?.error === "AUTH_REQUIRED") return authRequiredResult(token.message);
             if (!token || token.error) {
                 return reply({ status: "ISSUE_FAILED", nothing_charged: true, message: redactCardData(String(token?.message || "Token issue failed")).slice(0, 300) }, true);

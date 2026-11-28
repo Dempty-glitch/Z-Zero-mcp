@@ -118,6 +118,8 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
         </div>
         ${box}
         <p id="msg"></p>
+        ${mode === "hiddentoast" ? '<div style="opacity:0"><div role="alert">Your card was declined. Try a different card.</div></div><div role="alert" style="position:absolute;left:-9999px;top:0">Payment failed. Use a different payment method.</div>' : ""}
+        ${mode === "srtotal" ? '<div role="row" style="position:absolute;left:-9999px;top:0"><span>Total</span> <strong>$1.00</strong></div>' : ""}
         ${mode.startsWith("faq") ? '<section><h3>Need help?</h3><p>What if my card was declined? Payment failed before? Try a different card.</p></section>' : ""}
         ${mode === "widget" ? `<iframe name="support-frame" src="/deal-widget?tag=${tag}" width="300" height="60"></iframe>` : ""}
         <form id="f">${mode === "lateframes"
@@ -1133,4 +1135,122 @@ test("an error banner that prints the card number in groups across the cut: no p
 test("new-text diff ignores how a redrawn page spaces the same sentence", async () => {
     const { textNewSince } = await import(`${process.env.ZZ_TARGET}/dist/playwright_bridge.js`);
     assert.equal(textNewSince("What if my card  was declined?\nTotal", "What if my card was declined?\nTotal\n  Thank   you "), "Thank you");
+});
+
+// ─── round 3 of the fixes (1.12.6): auto_pay_checkout answers like execute_payment ──────────
+const autoPay = (mode, tag, max_amount = 10) => z.call("auto_pay_checkout", { checkout_url: page(mode, tag), card_alias: "Card_01", max_amount });
+const cancelCalls = () => z.api.callsTo("/api/tokens/cancel");
+const withCancel = async (answer, run) => {
+    z.api.route("POST /api/tokens/cancel", ({ body }) => {
+        const t = z.api.state.tokens.get(body.token);
+        if (t) t.status = "CANCELLED";
+        return answer;
+    });
+    try { return await run(); } finally { z.api.state.routes.delete("POST /api/tokens/cancel"); }
+};
+
+test("auto_pay: Pay was pressed and nothing came back → UNCONFIRMED, the card is KEPT and its token handed over; nothing is cancelled", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await autoPay("silent", "ap_silent");
+    assert.equal(r.parsed?.status, "UNCONFIRMED", r.text);
+    assert.equal(r.parsed.token_status, "ACTIVE");
+    assert.match(r.parsed.token, /^tok_/);
+    assert.match(r.parsed.next, /Do NOT pay again/);
+    assert.match(r.parsed.message, /NOT cancelled/);
+    assert.doesNotMatch(r.parsed.message, /Token released/);
+    assert.equal(cancelCalls().length, 0, "the card was not closed");
+    assert.equal(burnCalls().length, 0);
+    assert.equal(z.api.state.tokens.get(r.parsed.token).status, "ACTIVE");
+    assert.equal(hasPan(r.text), false);
+});
+
+test("auto_pay: the shop refuses the card → cancelled at once; the answer says the money is back", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await autoPay("declined", "ap_decl");
+    assert.equal(r.parsed?.status, "DECLINED", r.text);
+    assert.deepEqual([r.parsed.token_status, r.parsed.refund_sent], ["CANCELLED", true]);
+    assert.match(r.parsed.message, /cancelled and \$\d+(\.\d+)? returned to the wallet/);
+    assert.ok(!("token" in r.parsed));
+    assert.equal(cancelCalls().length, 1);
+});
+
+test("auto_pay: cancelled, but the server has NOT sent the refund (held) → the answer does not say the money is back", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withCancel([200, { success: true, refunded_amount: 7.14, tx_hash: null }], () => autoPay("declined", "ap_held"));
+    assert.deepEqual([r.parsed.status, r.parsed.token_status, r.parsed.refund_sent], ["DECLINED", "CANCELLED", false], r.text);
+    assert.match(r.parsed.message, /refund has NOT been sent yet/);
+    assert.doesNotMatch(r.parsed.message, /returned to the wallet|Token released/);
+});
+
+test("auto_pay: an unused-card fee kept at the cancel, and the rule, reach the agent", async () => {
+    z.api.reset(); z.sites.reset();
+    const policy = { note: "The next unused card costs $2." };
+    const r = await withCancel([200, { success: true, refunded_amount: 5.14, tx_hash: "0xrefund", unused_card_fee: 2, unused_card_policy: policy }], () => autoPay("declined", "ap_fee"));
+    assert.equal(r.parsed.unused_card_fee, 2, r.text);
+    assert.deepEqual(r.parsed.unused_card_policy, policy);
+    assert.match(r.parsed.message, /unused-card fee of \$2 was kept/);
+});
+
+test("auto_pay: the card could not be cancelled → the token is handed over so the agent can cancel it", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withCancel([503, { error: "TEMPORARILY_UNAVAILABLE" }], () => autoPay("declined", "ap_nocancel"));
+    assert.equal(r.parsed.token_status, "ACTIVE", r.text);
+    assert.match(r.parsed.token, /^tok_/);
+    assert.match(r.parsed.message, /could not be cancelled automatically/);
+});
+
+test("auto_pay: paid and recorded → SUCCESS / BURNED, and the rounding buffer is named as a surplus", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await autoPay("ok", "ap_ok");
+    assert.deepEqual([r.parsed?.status, r.parsed.token_status], ["SUCCESS", "BURNED"], r.text);
+    // The card is the total auto_pay read off the page plus its 2% rounding buffer; the buffer is the surplus.
+    // (On this fixture — built for deal orders, with a Subtotal row — auto_pay's reader takes $2.00.)
+    const s = r.parsed.surplus;
+    assert.deepEqual([s.card_amount, s.charged], [r.parsed.authorized_amount, r.parsed.detected_price]);
+    assert.ok(s.coming_back > 0 && Math.abs(s.card_amount - s.charged - s.coming_back) < 0.005, JSON.stringify(s));
+    assert.ok(!("not_recorded" in r.parsed));
+    assert.equal(cancelCalls().length, 0);
+});
+
+test("auto_pay: paid, but the server will not record it → PAID_BUT_NOT_RECORDED with what to do — never a plain SUCCESS with nothing said", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withBurn([[404, { error: "Token not found or already used/cancelled" }]], () => autoPay("ok", "ap_norec"));
+    assert.deepEqual([r.parsed?.status, r.parsed.token_status], ["SUCCESS", "PAID_BUT_NOT_RECORDED"], r.text);
+    assert.match(r.parsed.not_recorded.do_not, /Do NOT pay again/);
+    assert.equal(cancelCalls().length, 0, "a paid card is never cancelled");
+});
+
+test("cancel_payment_token: a refund not sent yet is said as such; a fee kept is passed on", async () => {
+    z.api.reset(); z.sites.reset();
+    const held = await withCancel([200, { success: true, refunded_amount: 7, tx_hash: null }], () => z.call("cancel_payment_token", { token: plain(), reason: "test" }));
+    assert.equal(held.parsed.refund_sent, false, held.text);
+    assert.match(held.parsed.message, /has NOT been sent yet/);
+    assert.doesNotMatch(held.parsed.message, /has been returned to the wallet/);
+    const fee = await withCancel([200, { success: true, refunded_amount: 5, tx_hash: "0xr", unused_card_fee: 2 }], () => z.call("cancel_payment_token", { token: plain(), reason: "test" }));
+    assert.deepEqual([fee.parsed.refund_sent, fee.parsed.unused_card_fee], [true, 2], fee.text);
+    assert.match(fee.parsed.message, /\$5 has been returned to the wallet\. An unused-card fee of \$2 was kept/);
+});
+
+test("request_payment_token: `currency` travels with the cart for a non-USD shop, and is left out for USD", async () => {
+    z.api.reset();
+    await z.call("request_payment_token", { card_alias: "Card_01", amount: 20, merchant: SHOP, currency: "jpy", cart: [{ title: "Tee", qty: 1, unit_price: 3000 }] });
+    await z.call("request_payment_token", { card_alias: "Card_01", amount: 20, merchant: SHOP, currency: "USD", cart: [{ title: "Tee", qty: 1, unit_price: 18 }] });
+    await z.call("request_payment_token", { card_alias: "Card_01", amount: 20, merchant: SHOP, cart: [{ title: "Tee", qty: 1, unit_price: 18 }] });
+    const sent = z.api.callsTo("/api/tokens/issue").map((c) => c.body.intent?.currency);
+    assert.deepEqual(sent, ["JPY", undefined, undefined]);
+    const bad = await z.call("request_payment_token", { card_alias: "Card_01", amount: 20, merchant: SHOP, currency: "yen" + "s" });
+    assert.equal(bad.isError, true);
+});
+
+test("an error banner that is in the page but not visible (faded-out parent, parked off-screen) does not turn a paid order into 'declined'", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "hiddentoast", { tag: "toast" });
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+});
+
+test("deal order: an off-screen copy of a 'Total' row with another amount is not read — the visible total is, and the order is paid", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(dealToken(), "srtotal", { tag: "srtotal" });
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+    assert.equal(r.parsed.deal.total_charged, 6.4);
 });

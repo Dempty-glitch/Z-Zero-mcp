@@ -369,6 +369,11 @@ server.registerTool(
                 .max(50)
                 .optional()
                 .describe("RECOMMENDED: the items you are buying, as the USER agreed to them. This becomes a signed intent bound to the card — proof of what was authorized."),
+            currency: z
+                .string()
+                .regex(/^[A-Za-z]{3}$/, "3-letter currency code, e.g. 'JPY'")
+                .optional()
+                .describe("Only when the cart's unit prices are NOT in US dollars: the currency they are in (ISO 4217, e.g. 'JPY', 'EUR'). `amount` is always USD. Leave it out for a USD shop."),
             ship_to: z
                 .string()
                 .optional()
@@ -402,7 +407,7 @@ server.registerTool(
             openWorldHint: true,
         },
     },
-    async ({ card_alias, amount, merchant, merchant_country, cart, ship_to, criteria, deal, list_total }) => {
+    async ({ card_alias, amount, merchant, merchant_country, cart, ship_to, criteria, deal, list_total, currency }) => {
         // An ordinary purchase names its amount; a deal order names its items and the checkout
         // total and lets the server compute the amount. One or the other — refused here, before
         // anything is sent.
@@ -429,6 +434,9 @@ server.registerTool(
                     : undefined,
                 ship_to,
                 criteria,
+                // The server reads unit prices as USD unless told otherwise (it refuses a card
+                // smaller than the cart it was shown). Sent only for a non-USD cart.
+                ...(currency && currency.toUpperCase() !== "USD" ? { currency: currency.toUpperCase() } : {}),
             }
             : undefined;
         const token = await issueTokenRemote(card_alias, isDeal ? undefined : amount, merchant, intentInput, {
@@ -1312,7 +1320,10 @@ server.registerTool(
                             refunded_amount: result.refunded_amount,
                             ...(result.unused_card_fee ? { unused_card_fee: result.unused_card_fee } : {}),
                             reason,
-                            message: `Token cancelled. $${result.refunded_amount} has been returned to the wallet.`
+                            refund_sent: result.refund_sent !== false,
+                            message: (result.refund_sent === false
+                                ? `Token cancelled. The $${result.refunded_amount} refund has NOT been sent yet — it is held for a check or will be retried automatically, and is not in the wallet yet. Tell the user; no action is needed from you.`
+                                : `Token cancelled. $${result.refunded_amount} has been returned to the wallet.`)
                                 + (result.unused_card_fee ? ` An unused-card fee of $${result.unused_card_fee} was kept — tell the user.` : "")
                                 + " You may request a new token with the correct amount.",
                             ...(result.unused_card_policy ? { unused_card_policy: result.unused_card_policy } : {}),
@@ -1596,6 +1607,7 @@ server.registerTool(
         description: "⚠️ MANDATORY: Read mcp://resources/sop first. One call for a PAYMENT page whose final total is already visible (digital goods / SaaS): issues a JIT card and completes the payment. " +
         "You MUST pass max_amount: the most, in US dollars, the owner agreed to pay for this — read the total on the page yourself, convert it to USD if the page is in another currency, and include tax/shipping. " +
         "The card is never larger than max_amount. On a USD page Z-Zero also reads the visible total and stops (no card) if it is above max_amount or cannot be read. " +
+        "If Pay was pressed and no confirmation was seen, the status is UNCONFIRMED and the card is KEPT (an order may exist): the result hands you the token — verify, then cancel_payment_token if there is no order. Any other failure cancels the card for you. " +
         "Card only: it never sends crypto to an address found on a page. For physical goods (Shopify, Etsy), use get_merchant_hints + request_payment_token + execute_payment instead.",
         inputSchema: {
             checkout_url: z
@@ -1738,14 +1750,25 @@ server.registerTool(
             // STEP 4: fill the form (reusing the same page).
             const fillResult = await fillCheckoutForm(checkout_url, cardData, page);
 
-            // Burn ONLY on a confirmed charge. Any other outcome releases the JIT token.
+            // Three ways out, the same as execute_payment (until 1.12.6 this tool had two: paid, or
+            // "cancel the card whatever happened" — independent review, 27/11/2026):
+            //   confirmed    → record it, and say so if the server could not;
+            //   unconfirmed  → Pay was pressed and nothing came back. An order MAY exist, so the
+            //                  card is KEPT: closing it could fail a charge the shop takes a
+            //                  moment later, and would file a card that was used as "unused".
+            //                  The token goes back to the agent, who verifies and then cancels.
+            //   anything else (declined, no fields, blocked, …) → no order can exist: cancel now.
             let autoReceipt: any = null;
+            let recorded: Awaited<ReturnType<typeof recordPaymentRemote>> | null = null;
+            let released: Awaited<ReturnType<typeof cancelTokenRemote>> | null = null;
+            const confirmed = fillResult.success && fillResult.status === 'confirmed';
+            const keptForCheck = !confirmed && fillResult.status === 'unconfirmed';
             // Same rule as execute_payment: burning needs both the flag and the
             // observed status to say confirmed (backtest E07).
-            if (fillResult.success && fillResult.status === 'confirmed') {
+            if (confirmed) {
                 tokenSettled = true;
-                const burnOk = await burnTokenRemote(token.token, fillResult.receipt_id);
-                if (!burnOk) console.error(`[WARN] Token burn failed for …${String(token.token).slice(-6)} — manual check needed`);
+                recorded = await recordPaymentRemote(token.token, fillResult.receipt_id);
+                if (!recorded.recorded) console.error(`[WARN] Payment of …${String(token.token).slice(-6)} was confirmed by the shop but not recorded by the server — manual check needed`);
                 // Signed receipt (Primitive 3) — never blocks the confirmed result
                 autoReceipt = await postReceiptRemote({
                     token: token.token,
@@ -1755,9 +1778,13 @@ server.registerTool(
                     card_last4: cardLast4,
                 }).catch(() => null);
             } else {
-                // Release the freshly-issued JIT token so the funds don't sit locked on a non-payment.
-                await cancelTokenRemote(token.token).catch(() => {});
-                tokenSettled = true;
+                if (keptForCheck) {
+                    tokenSettled = true;   // deliberately NOT cancelled — see above
+                } else {
+                    // Release the freshly-issued JIT token so the funds don't sit locked on a non-payment.
+                    released = await cancelTokenRemote(token.token).catch(() => null);
+                    tokenSettled = true;
+                }
                 // 📊 Auto-label the failed run (Primitive 2 corpus)
                 const label = classifyBridgeResult(fillResult.status, fillResult.message);
                 if (label) {
@@ -1774,9 +1801,47 @@ server.registerTool(
                 }
             }
 
+            // What became of the card and its hold, in words that are true for each case.
+            const releaseSaid = keptForCheck
+                ? "The card was NOT cancelled: Pay was pressed, so an order may exist."
+                : !released || released.error || !released.success
+                    ? "The card could not be cancelled automatically — call cancel_payment_token with the token below."
+                    : released.refund_sent === false
+                        ? "The card was cancelled; its refund has NOT been sent yet (held for a check, or retried automatically) and is not in the wallet yet."
+                        : `The card was cancelled and $${released.refunded_amount} returned to the wallet.` + (released.unused_card_fee ? ` An unused-card fee of $${released.unused_card_fee} was kept — tell the user.` : "");
+            const cancelFailed = !confirmed && !keptForCheck && (!released || released.error || !released.success);
+            // The visible USD total is what the shop charges; a card issued above it leaves a surplus.
+            const charged = detected && !nonUsd ? detected.amount : undefined;
+            const surplus = confirmed && charged !== undefined ? Math.max(0, Math.round((issueAmount - charged) * 100) / 100) : 0;
             return reply({
                 route: "CARD",
-                status: fillResult.success ? "SUCCESS" : (fillResult.status || "FILL_FAILED").toUpperCase(),
+                status: confirmed ? "SUCCESS" : (fillResult.status || "FILL_FAILED").toUpperCase(),
+                ...(confirmed ? { token_status: recorded?.recorded ? "BURNED" : "PAID_BUT_NOT_RECORDED" } : {}),
+                ...(keptForCheck ? {
+                    token_status: "ACTIVE",
+                    token: token.token,
+                    next: "Do NOT pay again. Check whether the order exists (the shop's confirmation page, the order email, or the owner). If it does NOT, call cancel_payment_token with this token to get the hold back; if it does, tell the owner and leave the card alone.",
+                } : {}),
+                ...(cancelFailed ? { token_status: "ACTIVE", token: token.token } : {}),
+                ...(!confirmed && !keptForCheck && !cancelFailed ? { token_status: "CANCELLED", refund_sent: released?.refund_sent !== false } : {}),
+                ...(released?.unused_card_fee ? { unused_card_fee: released.unused_card_fee } : {}),
+                ...(released?.unused_card_policy ? { unused_card_policy: released.unused_card_policy } : {}),
+                ...(confirmed && recorded && !recorded.recorded ? {
+                    not_recorded: {
+                        what: "The shop CONFIRMED this payment and the card has been charged, but Z-ZERO's server did not record it after " + recorded.attempts + " attempts.",
+                        server_said: [recorded.status ?? "no answer", recorded.error ?? ""].join(" ").trim(),
+                        do: "Tell your owner now, with the order id and this message. The order at the shop is real.",
+                        do_not: "Do NOT pay again, and do NOT cancel anything for it: the money is with the shop, not on hold.",
+                    },
+                } : {}),
+                ...(surplus > 0 ? {
+                    surplus: {
+                        card_amount: issueAmount,
+                        charged,
+                        coming_back: surplus,
+                        when: "Not yet. The unused part of the hold returns to the wallet after the shop settles the charge with the card issuer — usually 1 to 3 days. Nothing to do; do not cancel or re-request anything for it.",
+                    },
+                } : {}),
                 max_amount,
                 detected_price: detected ? detected.amount : null,
                 detected_currency: detected ? (nonUsd ? "NON_USD" : "USD") : null,
@@ -1786,9 +1851,9 @@ server.registerTool(
                     : (issueAmount > (detected?.amount ?? issueAmount)
                         ? `Locked $${issueAmount} = visible $${detected?.amount} + rounding buffer (never above max_amount); the unspent part returns after the charge settles.`
                         : undefined),
-                message: fillResult.success
-                    ? `✅ Confirmed: JIT card issued (limit $${issueAmount}) and the merchant showed an order confirmation.`
-                    : `❌ Not confirmed (${fillResult.status}): ${redactCardData(fillResult.message)} Token released.`,
+                message: confirmed
+                    ? `✅ Confirmed: JIT card issued (limit $${issueAmount}) and the merchant showed an order confirmation. ${redactCardData(fillResult.message)}`
+                    : `❌ Not confirmed (${fillResult.status}): ${redactCardData(fillResult.message)} ${releaseSaid}`,
                 ...untrusted(fillResult.page_detail),
                 // Order number as read off the page: page data, already card-scrubbed.
                 receipt_id: fillResult.receipt_id || null,
@@ -1800,7 +1865,7 @@ server.registerTool(
                         verify_url: autoReceipt.verify_url || null,
                     },
                 } : {}),
-            }, !fillResult.success);
+            }, !confirmed);
 
         } catch (err: any) {
             const raw = err?.message || String(err);

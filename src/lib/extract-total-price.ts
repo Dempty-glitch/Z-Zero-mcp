@@ -200,9 +200,15 @@ export function parsePricesText(text: string): DetectedPrice[] {
  */
 export async function extractCheckoutTotalStrict(page: Page, selector?: string): Promise<DetectedPrice | null> {
     const found: { kind: "hint" | "known" | "row"; text: string }[] = await page.evaluate((sel: string | null) => {
+        const docW = Math.max(document.documentElement.scrollWidth, window.innerWidth);
+        const docH = Math.max(document.documentElement.scrollHeight, window.innerHeight);
         const visible = (el: Element): boolean => {
             const r = el.getBoundingClientRect();
             if (r.width < 1 || r.height < 1) return false;
+            // Parked off-screen (a screen-reader-only copy at left:-9999px) is not on the page
+            // a person sees — the same rule extractTotalPrice applies (review, 27/11/2026).
+            const left = r.left + window.scrollX, top = r.top + window.scrollY;
+            if (left + r.width <= 0 || top + r.height <= 0 || left >= docW || top >= docH) return false;
             let opacity = 1;
             for (let n: Element | null = el; n; n = n.parentElement) {
                 const s = getComputedStyle(n);

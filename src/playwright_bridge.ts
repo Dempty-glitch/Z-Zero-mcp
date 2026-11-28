@@ -455,10 +455,23 @@ async function readPageAlerts(page: Page): Promise<string> {
             return at > 0 ? head.slice(0, at) : "";
         };
         const seen = new Set<string>();
+        const docW = Math.max(document.documentElement.scrollWidth, window.innerWidth);
+        const docH = Math.max(document.documentElement.scrollHeight, window.innerHeight);
         for (const el of Array.from(document.querySelectorAll('[role="alert"], [aria-live="assertive"], [role="status"][aria-live], [class*="error" i][class*="banner" i], [class*="notice" i][class*="error" i]'))) {
             const r = el.getBoundingClientRect();
-            const st = getComputedStyle(el);
-            if (r.width < 1 || r.height < 1 || st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") < 0.1) continue;
+            if (r.width < 1 || r.height < 1) continue;
+            // Something a person can actually see: not parked off-screen, and not inside a
+            // parent that is hidden or faded out (a toast kept in the page until it is needed
+            // sits in such a parent; its text is not what the shop is saying now).
+            const left = r.left + window.scrollX, top = r.top + window.scrollY;
+            if (left + r.width <= 0 || top + r.height <= 0 || left >= docW || top >= docH) continue;
+            let opacity = 1, hidden = false;
+            for (let n: Element | null = el; n; n = n.parentElement) {
+                const s = getComputedStyle(n);
+                if (s.display === "none" || s.visibility === "hidden") { hidden = true; break; }
+                opacity *= parseFloat(s.opacity || "1");
+            }
+            if (hidden || opacity < 0.1) continue;
             const t = ((el as HTMLElement).innerText || "").replace(/\s+/g, " ").trim();
             if (t.length >= 8) seen.add(cutAtSpace(t, 600));
             if (seen.size >= 3) break;

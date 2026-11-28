@@ -553,11 +553,22 @@ export async function cancelTokenRemote(token: string): Promise<any> {
         token,
     });
     if (data?.error) return data;
+    // The refund is SENT only when the server names its transaction. With none, the card is
+    // closed but the money has not moved yet: held for a check (the issuer reported activity
+    // on the card, or a daily limit was reached) or waiting for a retry. Until 1.12.6 this
+    // function said "refunded on-chain" either way, and dropped the unused-card fee and rule
+    // the server sends — so cancel_payment_token never told the agent a fee had been kept.
+    const sent = typeof data?.tx_hash === "string" && data.tx_hash.length > 0;
     return {
         success: !!data,
         refunded_amount: data?.refunded_amount || 0,
-        tx_hash: data?.tx_hash || null,   // On-chain refund tx hash
-        note: 'Stablecoin (USDC) refunded on-chain to your Base wallet.'
+        tx_hash: sent ? data.tx_hash : null,
+        refund_sent: sent,
+        ...(data?.unused_card_fee ? { unused_card_fee: data.unused_card_fee } : {}),
+        ...(data?.unused_card_policy ? { unused_card_policy: data.unused_card_policy } : {}),
+        note: sent
+            ? 'Stablecoin (USDC) refunded on-chain to your Base wallet.'
+            : 'The card is closed, but the refund has NOT been sent yet: it is held for a check or will be retried automatically. The money is not in the wallet yet.',
     };
 }
 

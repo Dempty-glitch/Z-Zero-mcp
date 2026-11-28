@@ -90,7 +90,7 @@ export async function fillCheckoutForm(
             }
         );
         // Deal orders: the total read off the page after the code was applied.
-        return finish(await settleDealCode(dealState.total !== undefined ? { ...result, amount: dealState.total } : result), secrets);
+        return finish(await settleDealCode(mayHavePaid(dealState.total !== undefined ? { ...result, amount: dealState.total } : result, dealState.payPressed === true)), secrets);
     } catch (err: unknown) {
         if (err instanceof TimeoutError) {
             // Pay was pressed (or may have been) before the time ran out: an order may exist.
@@ -110,12 +110,12 @@ export async function fillCheckoutForm(
                 message: `Checkout timed out after ${CHECKOUT_HARD_TIMEOUT_MS / 1000}s. The merchant page may be too slow or blocking automation.`,
             }), secrets);
         }
-        return finish(await settleDealCode({
+        return finish(await settleDealCode(mayHavePaid({
             success: false,
             status: 'error',
             message: 'The browser failed during the checkout attempt.',
             page_detail: err instanceof Error ? err.message : String(err),
-        }), secrets);
+        }, dealState.payPressed === true)), secrets);
     } finally {
         if (browser) await browser.close().catch(() => {});
         // Wipe the copy too: fill is over, nothing needs the values any more.
@@ -126,6 +126,24 @@ export async function fillCheckoutForm(
 }
 
 type Secrets = { number?: string; cvv?: string; code?: string; expMonth?: string; expYear?: string };
+
+/**
+ * Once Pay has been pressed (or may have been — the flag is set before the click), an attempt
+ * that then breaks off is 'unconfirmed', whatever it broke on: the browser failing, or a click
+ * that threw and left "no button was clicked". An order may exist. Reported as 'error' or
+ * 'not_submitted' it read as "nothing happened", and auto_pay_checkout cancelled the card on it
+ * (independent review, round 6). Only the hard timeout had this rule before.
+ */
+export function mayHavePaid(r: PaymentResult, payPressed: boolean): PaymentResult {
+    if (!payPressed || (r.status !== 'error' && r.status !== 'not_submitted')) return r;
+    return {
+        ...r,
+        success: false,
+        status: 'unconfirmed',
+        message: `Pay was pressed, then the attempt broke off before any order confirmation was seen (${r.status}: ${r.message}) ` +
+            `The token was NOT burned — verify whether the order went through before retrying (avoid double-charge).`,
+    };
+}
 
 /**
  * Cut THIS card's expiry out of a text, in the spellings a page or a browser error would use
@@ -463,15 +481,26 @@ async function readPageAlerts(page: Page): Promise<string> {
             // Something a person can actually see: not parked off-screen, and not inside a
             // parent that is hidden or faded out (a toast kept in the page until it is needed
             // sits in such a parent; its text is not what the shop is saying now).
-            const left = r.left + window.scrollX, top = r.top + window.scrollY;
-            if (left + r.width <= 0 || top + r.height <= 0 || left >= docW || top >= docH) continue;
-            let opacity = 1, hidden = false;
+            let opacity = 1, hidden = false, fixed = false;
             for (let n: Element | null = el; n; n = n.parentElement) {
                 const s = getComputedStyle(n);
                 if (s.display === "none" || s.visibility === "hidden") { hidden = true; break; }
                 opacity *= parseFloat(s.opacity || "1");
+                if (s.position === "fixed") fixed = true;
             }
             if (hidden || opacity < 0.1) continue;
+            // Where it is. An element pinned to the window (position: fixed, itself or a parent)
+            // is judged against the WINDOW: a toast waiting above the top edge
+            // (top: 0; transform: translateY(-100%)) is at -60px however far the page has been
+            // scrolled — adding the scroll offset put it "on the page" once the buyer had
+            // scrolled down to the Pay button (review, round 6). Anything else is judged
+            // against the whole document.
+            if (fixed) {
+                if (r.right <= 0 || r.bottom <= 0 || r.left >= window.innerWidth || r.top >= window.innerHeight) continue;
+            } else {
+                const left = r.left + window.scrollX, top = r.top + window.scrollY;
+                if (left + r.width <= 0 || top + r.height <= 0 || left >= docW || top >= docH) continue;
+            }
             const t = ((el as HTMLElement).innerText || "").replace(/\s+/g, " ").trim();
             if (t.length >= 8) seen.add(cutAtSpace(t, 600));
             if (seen.size >= 3) break;

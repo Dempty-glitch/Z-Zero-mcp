@@ -119,6 +119,8 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
         ${box}
         <p id="msg"></p>
         ${mode === "hiddentoast" ? '<div style="opacity:0"><div role="alert">Your card was declined. Try a different card.</div></div><div role="alert" style="position:absolute;left:-9999px;top:0">Payment failed. Use a different payment method.</div>' : ""}
+        ${mode === "fixedtoast" ? '<div role="alert" style="position:fixed;top:0;left:0;height:60px;transform:translateY(-100%)">Your card was declined. Try a different card.</div>' : ""}
+        ${mode.startsWith("fixed") ? '<div style="height:2500px"></div>' : ""}
         ${mode === "srtotal" ? '<div role="row" style="position:absolute;left:-9999px;top:0"><span>Total</span> <strong>$1.00</strong></div>' : ""}
         ${mode.startsWith("faq") ? '<section><h3>Need help?</h3><p>What if my card was declined? Payment failed before? Try a different card.</p></section>' : ""}
         ${mode === "widget" ? `<iframe name="support-frame" src="/deal-widget?tag=${tag}" width="300" height="60"></iframe>` : ""}
@@ -204,6 +206,8 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
                 // "faqthanks": a thank-you page whose help text talks about declined cards.
                 if (MODE === "faqthanks") { location.href = "/deal-thank-you-faq"; return; }
                 // "orderserr": the shop answers a REFUSAL at an address that looks like an order page.
+                // "fixedshown": a refusal in a banner pinned to the window, on a page scrolled far down.
+                if (MODE === "fixedshown") { document.getElementById("ok").innerHTML = '<div role="alert" style="position:fixed;top:10px;left:10px">Your card was declined. Try a different card.</div>'; return; }
                 if (MODE === "orderserr") { location.href = "/orders/12345/payment?error=declined"; return; }
                 // "nextconf": a waiting page whose QUERY STRING names the confirmation page it would go to next.
                 if (MODE === "nextconf") { location.href = "/deal-pending?next=confirmation&return_url=/thank-you"; return; }
@@ -1204,7 +1208,9 @@ test("auto_pay: paid and recorded → SUCCESS / BURNED, and the rounding buffer 
     const r = await autoPay("ok", "ap_ok");
     assert.deepEqual([r.parsed?.status, r.parsed.token_status], ["SUCCESS", "BURNED"], r.text);
     // The card is the total auto_pay read off the page plus its 2% rounding buffer; the buffer is the surplus.
-    // (On this fixture — built for deal orders, with a Subtotal row — auto_pay's reader takes $2.00.)
+    // The page has a "Subtotal $2.00" row and a "Total $7.00" row: the TOTAL is what is read (until
+    // 1.12.6 the reader took the subtotal and the card came out at $2.04 for a $7 order).
+    assert.deepEqual([r.parsed.detected_price, r.parsed.authorized_amount], [7, 7.14], r.text);
     const s = r.parsed.surplus;
     assert.deepEqual([s.card_amount, s.charged], [r.parsed.authorized_amount, r.parsed.detected_price]);
     assert.ok(s.coming_back > 0 && Math.abs(s.card_amount - s.charged - s.coming_back) < 0.005, JSON.stringify(s));
@@ -1253,4 +1259,43 @@ test("deal order: an off-screen copy of a 'Total' row with another amount is not
     const r = await pay(dealToken(), "srtotal", { tag: "srtotal" });
     assert.equal(r.parsed?.status, "confirmed", r.text);
     assert.equal(r.parsed.deal.total_charged, 6.4);
+});
+
+// ─── review round 6 (28/11/2026) ──────────────────────────────────────────────────────────
+test("a refusal toast pinned ABOVE the window (position: fixed, slid out of view) is not read once the page is scrolled: the paid order is 'confirmed'", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "fixedtoast", { tag: "fixedtoast" });
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+});
+
+test("a refusal banner pinned INSIDE the window on a scrolled page is read: 'declined'", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "fixedshown", { tag: "fixedshown" });
+    assert.equal(r.parsed?.status, "declined", r.text);
+    assert.match(r.text, /Your card was declined/);
+});
+
+test("once Pay may have been pressed, an attempt that breaks off is 'unconfirmed' — never 'error' or 'not_submitted'", async () => {
+    const { mayHavePaid } = await import(`${process.env.ZZ_TARGET}/dist/playwright_bridge.js`);
+    const broke = { success: false, status: "error", message: "The browser failed during the checkout attempt.", page_detail: "Target closed" };
+    const noClick = { success: false, status: "not_submitted", message: "3 fields injected. No Pay/Submit button could be found or clicked." };
+    for (const r of [broke, noClick]) {
+        const after = mayHavePaid(r, true);
+        assert.deepEqual([after.success, after.status], [false, "unconfirmed"]);
+        assert.match(after.message, /Pay was pressed.*NOT burned.*avoid double-charge/);
+        assert.deepEqual(mayHavePaid(r, false), r, "Pay was not pressed: the result is left as it is");
+    }
+    assert.equal(after_page_detail(mayHavePaid(broke, true)), "Target closed");
+    // Results that already say what happened are never rewritten.
+    for (const status of ["confirmed", "declined", "unconfirmed", "blocked", "no_fields", "deal_not_applied"]) {
+        const r = { success: status === "confirmed", status, message: "m" };
+        assert.deepEqual(mayHavePaid(r, true), r, status);
+    }
+});
+function after_page_detail(r) { return r.page_detail; }
+
+test("auto_pay: the refund is held AND a fee was kept → the message says both", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await withCancel([200, { success: true, refunded_amount: 5.14, tx_hash: null, unused_card_fee: 2 }], () => autoPay("declined", "ap_held_fee"));
+    assert.match(r.parsed.message, /refund has NOT been sent yet.*unused-card fee of \$2 was kept/, r.text);
 });

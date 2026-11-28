@@ -116,7 +116,9 @@ export async function extractTotalPrice(page: Page): Promise<DetectedPrice | nul
         for (const el of Array.from(document.querySelectorAll("body *"))) {
             if (el.children.length >= 5) continue;
             const t = textOf(el).toLowerCase();
-            if ((t.includes("total") || t.includes("amount due") || t.includes("you pay")) && t.length < 200 && visible(el)) {
+            // "total" as a WORD: includes("total") also took a bare "Subtotal $2.00" row for
+            // the total, and the card was sized for the goods without shipping (review, round 6).
+            if ((/\btotal\b/.test(t) || t.includes("amount due") || t.includes("you pay")) && t.length < 200 && visible(el)) {
                 out.push({ strategy: 2, text: textOf(el) });
             }
         }

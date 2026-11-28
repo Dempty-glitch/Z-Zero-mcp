@@ -1807,7 +1807,7 @@ server.registerTool(
                 : !released || released.error || !released.success
                     ? "The card could not be cancelled automatically — call cancel_payment_token with the token below."
                     : released.refund_sent === false
-                        ? "The card was cancelled; its refund has NOT been sent yet (held for a check, or retried automatically) and is not in the wallet yet."
+                        ? "The card was cancelled; its refund has NOT been sent yet (held for a check, or retried automatically) and is not in the wallet yet." + (released.unused_card_fee ? ` An unused-card fee of $${released.unused_card_fee} was kept — tell the user.` : "")
                         : `The card was cancelled and $${released.refunded_amount} returned to the wallet.` + (released.unused_card_fee ? ` An unused-card fee of $${released.unused_card_fee} was kept — tell the user.` : "");
             const cancelFailed = !confirmed && !keptForCheck && (!released || released.error || !released.success);
             // The visible USD total is what the shop charges; a card issued above it leaves a surplus.

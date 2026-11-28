@@ -38,7 +38,7 @@ console.error(`[Z-ZERO MCP] 🚀 Base + USDC (gasless)`);
 import { fillCheckoutForm } from "./playwright_bridge.js";
 import { ucpDiscover, UcpMcpClient, ucpCreateCheckout, type UcpAddress } from "./ucp_bridge.js";
 import type { CheckoutHints, DealPayment } from "./types.js";
-import { extractTotalPrice, pageMentionsOtherCurrency } from "./lib/extract-total-price.js";
+import { extractTotalPrice, extractCheckoutTotalStrict, pageMentionsOtherCurrency } from "./lib/extract-total-price.js";
 import { launchBrowser, warmUpBrowser } from "./lib/browser.js";
 import { setPassportKey, getPassportKey, persistPassportKey, ensureKeyReady, keyStatus } from "./lib/key-store.js"; // Hot-Swap + rotate-on-connect (set_api_key AND config key)
 import { assertSafeCheckoutUrl } from "./lib/url-guard.js";
@@ -1676,7 +1676,11 @@ server.registerTool(
 
             // STEP 1: cross-check the visible total.
             console.error(`[AUTO-PAY] Reading the visible total…`);
-            const detected = await extractTotalPrice(page);
+            // The STRICT reader first (the row that says "Total", one price, no guessing — the
+            // one deal orders are checked with); the loose one only when it finds nothing. On
+            // a real Shopify checkout the loose reader took the item price ($2.00) for the total
+            // ($4.00): the card came out at $2.04 and the shop refused it (real run, 28/11/2026).
+            const detected = (await extractCheckoutTotalStrict(page).catch(() => null)) ?? await extractTotalPrice(page);
             const nonUsd = detected?.currency === "NON_USD" || (detected?.currency === "USD" && await pageMentionsOtherCurrency(page));
 
             let issueAmount: number;

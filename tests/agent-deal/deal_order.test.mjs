@@ -109,6 +109,7 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
     return html(res, `${RECORDER}
         <h1>Checkout</h1>
         <p>Floating Cloth Candle, Set of 2 × 1</p>
+        ${mode === "shopsummary" ? '<!-- as on a real Shopify checkout: this block comes BEFORE the Total row --><section><div><span>Cost summary</span> <span>Item</span> <span>Value</span> <span>Subtotal $2.00 Shipping $5.00 Total USD $7.00</span></div></section>' : ""}
         <div role="table">
           <div role="row"><span>Subtotal</span> <span id="sub">$2.00</span></div>
           <div role="row" id="disc-row" hidden><span id="disc"></span> <button id="rm" type="button" aria-label="Remove discount">×</button></div>
@@ -121,6 +122,7 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
         ${mode === "hiddentoast" ? '<div style="opacity:0"><div role="alert">Your card was declined. Try a different card.</div></div><div role="alert" style="position:absolute;left:-9999px;top:0">Payment failed. Use a different payment method.</div>' : ""}
         ${mode === "fixedtoast" ? '<div role="alert" style="position:fixed;top:0;left:0;height:60px;transform:translateY(-100%)">Your card was declined. Try a different card.</div>' : ""}
         ${mode.startsWith("fixed") ? '<div style="height:2500px"></div>' : ""}
+        ${["srdecline", "sronly"].includes(mode) ? '<div id="live" role="alert" aria-live="assertive" style="position:absolute;left:-9999px;top:0;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)"></div>' : ""}
         ${mode === "srtotal" ? '<div role="row" style="position:absolute;left:-9999px;top:0"><span>Total</span> <strong>$1.00</strong></div>' : ""}
         ${mode.startsWith("faq") ? '<section><h3>Need help?</h3><p>What if my card was declined? Payment failed before? Try a different card.</p></section>' : ""}
         ${mode === "widget" ? `<iframe name="support-frame" src="/deal-widget?tag=${tag}" width="300" height="60"></iframe>` : ""}
@@ -208,6 +210,15 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
                 // "orderserr": the shop answers a REFUSAL at an address that looks like an order page.
                 // "fixedshown": a refusal in a banner pinned to the window, on a page scrolled far down.
                 if (MODE === "fixedshown") { document.getElementById("ok").innerHTML = '<div role="alert" style="position:fixed;top:10px;left:10px">Your card was declined. Try a different card.</div>'; return; }
+                // "srdecline": the refusal as Shopify-like checkouts give it — a visible box that is NOT marked
+                // as an alert, and the same words put into a screen-reader live region nobody can see.
+                // "sronly": only the live region. "plainbanner": only the unmarked visible box.
+                if (["srdecline", "sronly", "plainbanner"].includes(MODE)) {
+                    const said = "There was an issue processing your payment. Try again or use a different payment method.";
+                    if (MODE !== "plainbanner") document.getElementById("live").textContent = said;
+                    if (MODE !== "sronly") document.getElementById("ok").innerHTML = '<div class="pay-msg">' + said + "</div>";
+                    return;
+                }
                 if (MODE === "orderserr") { location.href = "/orders/12345/payment?error=declined"; return; }
                 // "nextconf": a waiting page whose QUERY STRING names the confirmation page it would go to next.
                 if (MODE === "nextconf") { location.href = "/deal-pending?next=confirmation&return_url=/thank-you"; return; }
@@ -1310,4 +1321,33 @@ test("auto_pay: a checkout link longer than 200 characters — the card is reque
     assert.equal(sent, SHOP, "the host alone");
     assert.ok(sent.length <= 200);
     assert.equal(r.parsed?.status, "SUCCESS", r.text);
+});
+
+// ─── second real-money run (28/11/2026): what 1.12.6–1.12.7 got wrong on a real Shopify checkout ──
+for (const [mode, what] of [
+    ["srdecline", "a visible box that is not marked as an alert + a screen-reader live region"],
+    ["sronly", "only a screen-reader live region nobody can see"],
+    ["plainbanner", "only a visible box that is not marked as an alert"],
+]) {
+    test(`a refusal that appears after Pay as ${what} is 'declined', and its words come back`, async () => {
+        z.api.reset(); z.sites.reset();
+        const r = await pay(plain(), mode, { tag: mode });
+        assert.equal(r.parsed?.status, "declined", r.text);
+        assert.match(r.parsed.untrusted_page_data?.text ?? "", /issue processing your payment/);
+        assert.equal(z.api.callsTo("/api/tokens/burn").length, 0);
+    });
+}
+
+test("the rule that keeps stale hidden alerts out still holds: alerts that were in the page BEFORE Pay and cannot be seen are not read", async () => {
+    z.api.reset(); z.sites.reset();
+    for (const mode of ["hiddentoast", "fixedtoast"]) {
+        const r = await pay(plain(), mode, { tag: `still_${mode}` });
+        assert.equal(r.parsed?.status, "confirmed", `${mode}: ${r.text}`);
+    }
+});
+
+test("auto_pay: a summary block that lists Subtotal, Shipping and Total in one line (Shopify) — the card is sized from the TOTAL row", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await autoPay("shopsummary", "ap_summary");
+    assert.deepEqual([r.parsed?.status, r.parsed.detected_price, r.parsed.authorized_amount], ["SUCCESS", 7, 7.14], r.text);
 });

@@ -162,6 +162,8 @@ export function hideExpiry(text: string, secrets: { expMonth?: string; expYear?:
 
 /** Per page: what the page said just before Pay was first pressed (see detectPaymentOutcome). */
 const textBeforePay = new WeakMap<Page, string>();
+/** Per page: the alert texts that were in the page just before Pay was first pressed. */
+const alertsBeforePay = new WeakMap<Page, string[]>();
 type DealState = {
     /** The page total read after the code was applied. */
     total?: number;
@@ -461,8 +463,17 @@ const ALERT_DECLINE_RE = /(?:issue|problem|error|trouble) (?:processing|with) (?
  * cut short. Page text — untrusted data for whoever reads it, and scrubbed of card values and
  * deal codes before it leaves the bridge (finish()).
  */
-async function readPageAlerts(page: Page): Promise<string> {
-    return page.evaluate(() => {
+/**
+ * `before`: the alert texts that were in the page just before Pay was pressed (alertsBeforePay).
+ * With it, an alert whose text is NEW since then counts even when a person cannot see it —
+ * a checkout announces a refusal through a screen-reader live region (1px, clipped, parked
+ * off-screen) as well as, or instead of, a visible box. 1.12.6 began to require "visible" to
+ * keep stale, hidden toasts out, and with that stopped reading a real Shopify refusal: a
+ * declined card came back 'unconfirmed' with no page text (real run, 28/11/2026). Stale is
+ * what the rule was after; "was it there before Pay" says stale, "can it be seen" does not.
+ */
+async function readPageAlerts(page: Page, before?: string[]): Promise<string> {
+    return page.evaluate((known: string[] | null) => {
         // Cut at a SPACE, never inside a word: a deal code or a card number that sat across the
         // cut used to leave here as a fragment the scrubbing in finish() no longer recognised
         // (independent review, 27/11/2026). A word longer than the limit is dropped whole.
@@ -477,10 +488,8 @@ async function readPageAlerts(page: Page): Promise<string> {
         const docH = Math.max(document.documentElement.scrollHeight, window.innerHeight);
         for (const el of Array.from(document.querySelectorAll('[role="alert"], [aria-live="assertive"], [role="status"][aria-live], [class*="error" i][class*="banner" i], [class*="notice" i][class*="error" i]'))) {
             const r = el.getBoundingClientRect();
-            if (r.width < 1 || r.height < 1) continue;
-            // Something a person can actually see: not parked off-screen, and not inside a
-            // parent that is hidden or faded out (a toast kept in the page until it is needed
-            // sits in such a parent; its text is not what the shop is saying now).
+            const t = ((el as HTMLElement).innerText || (el.textContent ?? "")).replace(/\s+/g, " ").trim();
+            if (t.length < 8) continue;
             let opacity = 1, hidden = false, fixed = false;
             for (let n: Element | null = el; n; n = n.parentElement) {
                 const s = getComputedStyle(n);
@@ -488,7 +497,14 @@ async function readPageAlerts(page: Page): Promise<string> {
                 opacity *= parseFloat(s.opacity || "1");
                 if (s.position === "fixed") fixed = true;
             }
-            if (hidden || opacity < 0.1) continue;
+            // display:none / visibility:hidden is announced to nobody: never read.
+            if (hidden) continue;
+            // New since Pay was pressed → the shop is saying it NOW, seen or only announced.
+            if (known && !known.includes(t)) { seen.add(cutAtSpace(t, 600)); if (seen.size >= 3) break; continue; }
+            // Otherwise it must be something a person can actually see: not parked off-screen,
+            // and not inside a parent that is faded out (a toast kept in the page until it is
+            // needed sits like that; its text is not what the shop is saying now).
+            if (r.width < 1 || r.height < 1 || opacity < 0.1) continue;
             // Where it is. An element pinned to the window (position: fixed, itself or a parent)
             // is judged against the WINDOW: a toast waiting above the top edge
             // (top: 0; transform: translateY(-100%)) is at -60px however far the page has been
@@ -501,8 +517,7 @@ async function readPageAlerts(page: Page): Promise<string> {
                 const left = r.left + window.scrollX, top = r.top + window.scrollY;
                 if (left + r.width <= 0 || top + r.height <= 0 || left >= docW || top >= docH) continue;
             }
-            const t = ((el as HTMLElement).innerText || "").replace(/\s+/g, " ").trim();
-            if (t.length >= 8) seen.add(cutAtSpace(t, 600));
+            seen.add(cutAtSpace(t, 600));
             if (seen.size >= 3) break;
         }
         // Far longer than what is handed back (PAGE_DETAIL_MAX): the short cut is made in
@@ -510,13 +525,32 @@ async function readPageAlerts(page: Page): Promise<string> {
         // written with spaces ("4242 4242 4242 4242") that sat across an early cut left its
         // first groups behind, where the scrubbing no longer saw a card number (review, round 4).
         return cutAtSpace(Array.from(seen).join(" | "), 1500);
-    }).catch(() => "");
+    }, before ?? null).catch(() => "");
+}
+
+/** Every alert text in the page that is not display:none / visibility:hidden — seen or not. */
+async function readAlertTextsRaw(page: Page): Promise<string[]> {
+    return page.evaluate(() => {
+        const out: string[] = [];
+        for (const el of Array.from(document.querySelectorAll('[role="alert"], [aria-live="assertive"], [role="status"][aria-live], [class*="error" i][class*="banner" i], [class*="notice" i][class*="error" i]'))) {
+            let hidden = false;
+            for (let n: Element | null = el; n; n = n.parentElement) {
+                const s = getComputedStyle(n);
+                if (s.display === "none" || s.visibility === "hidden") { hidden = true; break; }
+            }
+            if (hidden) continue;
+            const t = ((el as HTMLElement).innerText || (el.textContent ?? "")).replace(/\s+/g, " ").trim();
+            if (t.length >= 8) out.push(t);
+        }
+        return out;
+    }).catch(() => []);
 }
 
 type OutcomeKind = 'confirmed' | 'declined' | 'unconfirmed';
 
 /** The whole line a decline phrase sits on (readableText puts one text node per line). */
 const DECLINE_LINE_RE = new RegExp(`[^\\n]*(?:${DECLINE_TEXT_RE.source})[^\\n]*`, "i");
+const ALERT_LINE_RE = new RegExp(`[^\\n]*(?:${ALERT_DECLINE_RE.source})[^\\n]*`, "i");
 function cutWords(t: string, max: number): string {
     const s = t.replace(/\s+/g, " ").trim();
     if (s.length <= max) return s;
@@ -611,7 +645,7 @@ async function detectPaymentOutcome(
             continue;
         }
 
-        const alerts = await readPageAlerts(page);
+        const alerts = await readPageAlerts(page, alertsBeforePay.get(page));
         const movedOff = (() => {
             try { const u = new URL(currentUrl); return (u.origin + u.pathname) !== checkoutPath; } catch { return false; }
         })();
@@ -637,9 +671,16 @@ async function detectPaymentOutcome(
             return { kind: 'declined', page_said: alerts || undefined };
         }
         if (!urlSignal && !textSignal) {
-            const fresh = textNewSince(textBeforePay.get(page), bodyText);
-            if (DECLINE_TEXT_RE.test(fresh)) {
-                return { kind: 'declined', page_said: alerts || cutWords(fresh.match(DECLINE_LINE_RE)?.[0] ?? '', 200) || undefined };
+            const before = textBeforePay.get(page);
+            const fresh = textNewSince(before, bodyText);
+            // The banner's own words ("There was an issue processing your payment…", "use a
+            // different payment method") also count in text that is NEW since Pay, whatever
+            // element holds it: a visible refusal box need not be marked as an alert. Only with
+            // a snapshot — without one "new" means everything, and those words are too common.
+            const freshRefusal = DECLINE_TEXT_RE.test(fresh) || (before !== undefined && ALERT_DECLINE_RE.test(fresh));
+            if (freshRefusal) {
+                const line = fresh.match(DECLINE_LINE_RE)?.[0] ?? fresh.match(ALERT_LINE_RE)?.[0] ?? '';
+                return { kind: 'declined', page_said: alerts || cutWords(line, 200) || undefined };
             }
         }
 
@@ -670,7 +711,7 @@ async function detectPaymentOutcome(
 
     // No clear signal within the window — safe default, caller will NOT burn. Whatever the
     // page's error banner says goes back with it, so the agent can judge for itself.
-    return { kind: 'unconfirmed', page_said: (await readPageAlerts(page)) || undefined };
+    return { kind: 'unconfirmed', page_said: (await readPageAlerts(page, alertsBeforePay.get(page))) || undefined };
 }
 
 /** Map a detected outcome to the PaymentResult shape (receipt only ever real). */
@@ -718,7 +759,10 @@ async function clickIfStillLocked(gate: CardGate, btn: ElementHandle, dealState?
             if (dealState) dealState.payPressed = true;
             // What the page says NOW, before it answers the payment (first press only).
             const pg = gate.pageOf();
-            if (!textBeforePay.has(pg)) textBeforePay.set(pg, await readableText(pg).catch(() => ""));
+            if (!textBeforePay.has(pg)) {
+                textBeforePay.set(pg, await readableText(pg).catch(() => ""));
+                alertsBeforePay.set(pg, await readAlertTextsRaw(pg));
+            }
             await btn.click();
             return 'clicked';
         }

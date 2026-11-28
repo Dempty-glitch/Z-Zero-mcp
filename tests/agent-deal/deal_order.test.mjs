@@ -123,7 +123,8 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
         ${mode === "hiddentoast" ? '<div style="opacity:0"><div role="alert">Your card was declined. Try a different card.</div></div><div role="alert" style="position:absolute;left:-9999px;top:0">Payment failed. Use a different payment method.</div>' : ""}
         ${mode === "fixedtoast" ? '<div role="alert" style="position:fixed;top:0;left:0;height:60px;transform:translateY(-100%)">Your card was declined. Try a different card.</div>' : ""}
         ${mode.startsWith("fixed") ? '<div style="height:2500px"></div>' : ""}
-        ${["srdecline", "sronly"].includes(mode) ? '<div id="live" role="alert" aria-live="assertive" style="position:absolute;left:-9999px;top:0;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)"></div>' : ""}
+        ${mode.startsWith("preorder") ? '<aside><h3>Order summary</h3><p>Order number: #9001</p></aside>' : ""}
+        ${["srdecline", "sronly", "preordersr"].includes(mode) ? '<div id="live" role="alert" aria-live="assertive" style="position:absolute;left:-9999px;top:0;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)"></div>' : ""}
         ${mode === "innerhidden" ? '<div role="alert" style="padding:4px"><span style="display:none">Your card was declined. Try a different card.</span></div>' : ""}
         ${mode === "srtotal" ? '<div role="row" style="position:absolute;left:-9999px;top:0"><span>Total</span> <strong>$1.00</strong></div>' : ""}
         ${mode.startsWith("faq") ? '<section><h3>Need help?</h3><p>What if my card was declined? Payment failed before? Try a different card.</p></section>' : ""}
@@ -215,7 +216,12 @@ z.sites.page("/deal-checkout", ({ res, q, html, RECORDER }) => {
                 // "srdecline": the refusal as Shopify-like checkouts give it — a visible box that is NOT marked
                 // as an alert, and the same words put into a screen-reader live region nobody can see.
                 // "sronly": only the live region. "plainbanner": only the unmarked visible box.
-                if (["srdecline", "sronly", "plainbanner"].includes(MODE)) {
+                // "preorder…": a pay-for-an-existing-order page — "Order number: #9001" is printed BEFORE Pay.
+                // "preorderpaid": it then thanks the buyer. "preorderstill": it says nothing at all.
+                // "preordersr": it refuses the way "srdecline" does.
+                if (MODE === "preorderpaid") { document.getElementById("ok").innerText = "Thank you for your order!"; return; }
+                if (MODE === "preorderstill") return;
+                if (["srdecline", "sronly", "plainbanner", "preordersr"].includes(MODE)) {
                     const said = "There was an issue processing your payment. Try again or use a different payment method.";
                     if (MODE !== "plainbanner") document.getElementById("live").textContent = said;
                     if (MODE !== "sronly") document.getElementById("ok").innerHTML = '<div class="pay-msg">' + said + "</div>";
@@ -1355,6 +1361,29 @@ for (const [mode, what] of [
         assert.equal(z.api.callsTo("/api/tokens/burn").length, 0);
     });
 }
+
+// Review round 9: words that were on the page BEFORE Pay are not evidence that Pay worked.
+test("an order number printed on the page before Pay does not make a refusal 'confirmed'", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "preordersr", { tag: "preordersr" });
+    assert.equal(r.parsed?.status, "declined", r.text);
+    assert.match(r.parsed.untrusted_page_data?.text ?? "", /issue processing your payment/);
+    assert.equal(z.api.callsTo("/api/tokens/burn").length, 0);
+});
+
+test("…nor does it make a page that says nothing after Pay 'confirmed' (it is 'unconfirmed', the card is kept)", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "preorderstill", { tag: "preorderstill" });
+    assert.equal(r.parsed?.status, "unconfirmed", r.text);
+    assert.equal(z.api.callsTo("/api/tokens/burn").length, 0);
+});
+
+test("…and when that page then thanks the buyer it is 'confirmed', with the number that was already printed", async () => {
+    z.api.reset(); z.sites.reset();
+    const r = await pay(plain(), "preorderpaid", { tag: "preorderpaid" });
+    assert.equal(r.parsed?.status, "confirmed", r.text);
+    assert.equal(r.parsed?.receipt_id, "9001", r.text);
+});
 
 test("the rule that keeps stale hidden alerts out still holds: alerts that were in the page BEFORE Pay and cannot be seen are not read", async () => {
     z.api.reset(); z.sites.reset();

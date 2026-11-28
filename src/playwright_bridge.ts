@@ -663,7 +663,15 @@ async function detectPaymentOutcome(
         // The address is judged by its PATH only. A query string names where the shop would go
         // next ("?return_url=/thank-you", "?next=confirmation"), not where the buyer is.
         const urlSignal = movedOff && SUCCESS_URL_RE.test((() => { try { return new URL(currentUrl).pathname; } catch { return ''; } })());
-        const textSignal = SUCCESS_TEXT_RE.test(bodyText);
+        // Confirmation WORDS count only in text that is new since Pay was pressed. A page that
+        // takes payment for an existing order prints "Order number: #9001" before anyone pays:
+        // read on the whole page, that line made a refused card — or a page that said nothing —
+        // 'confirmed' (review round 9; there since 1.12.3). Without a snapshot everything is
+        // "new" and the judgement is what it was. The order NUMBER is still read from the whole
+        // page below: it may well have been printed before.
+        const before = textBeforePay.get(page);
+        const fresh = textNewSince(before, bodyText);
+        const textSignal = SUCCESS_TEXT_RE.test(fresh);
         // "New since Pay" lets an unseen live region speak — but only while nothing on the page
         // says the order went through. A page that shows a confirmation (its address or its
         // words) is a different page from the one Pay was pressed on: every alert it carries is
@@ -690,8 +698,6 @@ async function detectPaymentOutcome(
             return { kind: 'declined', page_said: alerts || undefined };
         }
         if (!urlSignal && !textSignal) {
-            const before = textBeforePay.get(page);
-            const fresh = textNewSince(before, bodyText);
             // The banner's own words ("There was an issue processing your payment…", "use a
             // different payment method") also count in text that is NEW since Pay, whatever
             // element holds it: a visible refusal box need not be marked as an alert. Only with

@@ -109,3 +109,37 @@ test("browser: page and XHR to the store are signed; images and third parties ar
     assert.equal(img?.h["signature"], undefined, "image not signed");
     assert.equal(third?.h["signature"], undefined, "third party not signed");
 });
+
+import { scopesFor } from "../dist/lib/web-bot-auth.js";
+
+test("scope: the card's store is signed even when the opened link is on the platform host", () => {
+    assert.deepEqual(scopesFor("https://9f1nt8-4y.myshopify.com/cart/c/x?key=y", "fenleyco.com").sort(), ["9f1nt8-4y.myshopify.com", "fenleyco.com"]);
+    assert.deepEqual(scopesFor("https://checkout.fenleyco.com/c", "https://fenleyco.com/products/a"), ["checkout.fenleyco.com", "fenleyco.com"]);
+    assert.deepEqual(scopesFor("https://shop.example/c", null), ["shop.example"]);
+    assert.deepEqual(scopesFor("https://shop.example/c", "not a domain"), ["shop.example"]);
+    assert.deepEqual(scopesFor("http://shop.example/c", undefined), []);
+});
+
+test("browser: UCP link on myshopify + the store's checkout are signed, another store is not", async (t) => {
+    _resetWebBotAuth();
+    for (const h of ["abc.myshopify.com", "checkout.shop.example"]) assert.ok(await nextSignature(h, serve(10)));
+    const browser = await chromium.launch();
+    t.after(() => browser.close());
+    const context = await browser.newContext();
+    const seen: Record<string, string | undefined> = {};
+    await context.route("**/*", async (route) => {
+        const u = new URL(route.request().url());
+        seen[u.host] = route.request().headers()["signature"];
+        if (u.host === "abc.myshopify.com") return route.fulfill({ status: 200, contentType: "text/html", body:
+            '<script>fetch("https://checkout.shop.example/checkouts/1").catch(()=>{});fetch("https://evil.myshopify.com/x").catch(()=>{})</script>' });
+        return route.fulfill({ status: 200, headers: { "access-control-allow-origin": "*" }, body: "" });
+    });
+    await attachWebBotAuth(context, "https://abc.myshopify.com/cart/c/1?key=k", "shop.example");
+    const page = await context.newPage();
+    await page.goto("https://abc.myshopify.com/cart/c/1?key=k");
+    await page.waitForTimeout(400);
+    assert.ok(seen["abc.myshopify.com"], "opened link signed");
+    assert.ok(seen["checkout.shop.example"], "the card's store (checkout subdomain) signed");
+    assert.ok("evil.myshopify.com" in seen, "other store was requested");
+    assert.equal(seen["evil.myshopify.com"], undefined, "another store on the platform is not signed");
+});

@@ -10,8 +10,10 @@
 //
 // What gets signed: page loads and the page's own XHR/fetch calls to the checkout's host
 // (and its subdomains) — not images, scripts, fonts, third parties or the Z-ZERO API.
-// The scope is the checkout's host itself, like the card's domain lock (lib/domain-lock.ts):
-// on shared platforms (x.myshopify.com, x.vercel.app) only that one store is in scope.
+// The scope is the store the card is locked to (lib/domain-lock.ts), plus the host of the
+// link the agent opened: a UCP continue_url on x.myshopify.com redirects to the store's own
+// checkout (checkout.shop.com), and both must be signed. On shared platforms
+// (x.myshopify.com, x.vercel.app) only that one store is in scope, never the platform.
 //
 // Never in the way of a purchase: any failure (server switched off, network, timeout,
 // batch used up) means the request goes out unsigned, exactly as before. A "switched off"
@@ -122,22 +124,41 @@ export async function nextSignature(authority: string, fetchFn: FetchFn = fetch,
     return null;
 }
 
-/** Sign this context's page loads and XHR/fetch to the checkout's store. Never throws. */
-export async function attachWebBotAuth(context: BrowserContext, checkoutUrl: string): Promise<void> {
-    if (disabledByEnv()) return;
-    let scope: string;
+/** Host of a merchant given as a domain ("shop.com") or a URL; null when unusable. */
+function hostOfMerchant(merchant: string | null | undefined): string | null {
+    if (!merchant) return null;
+    try {
+        const h = merchant.includes("://") ? new URL(merchant).hostname : merchant.split(/[/?#:]/)[0];
+        return /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(h) ? h : null;
+    } catch {
+        return null;
+    }
+}
+
+/** The hosts this context signs for: the card's store and the opened link's host. */
+export function scopesFor(checkoutUrl: string, merchantDomain?: string | null): string[] {
+    const scopes = new Set<string>();
     try {
         const u = new URL(checkoutUrl);
-        if (u.protocol !== "https:") return;
-        scope = scopeOf(u.hostname);
-    } catch {
-        return;
-    }
+        if (u.protocol === "https:") scopes.add(scopeOf(u.hostname));
+    } catch { /* ignore */ }
+    const m = hostOfMerchant(merchantDomain);
+    if (m) scopes.add(scopeOf(m));
+    return [...scopes];
+}
+
+const logged = new Set<string>();
+
+/** Sign this context's page loads and XHR/fetch to the card's store. Never throws. */
+export async function attachWebBotAuth(context: BrowserContext, checkoutUrl: string, merchantDomain?: string | null): Promise<void> {
+    if (disabledByEnv()) return;
+    const scopes = scopesFor(checkoutUrl, merchantDomain);
+    if (scopes.length === 0) return;
     let apiHost = "";
     try { apiHost = new URL(resolveApiBaseUrl()).hostname; } catch { /* ignore */ }
     try {
         await context.route(
-            (url) => url.protocol === "https:" && url.hostname !== apiHost && inScope(url.hostname, scope),
+            (url) => url.protocol === "https:" && url.hostname !== apiHost && scopes.some((s) => inScope(url.hostname, s)),
             async (route) => {
                 const req = route.request();
                 let sig: AgentSignature | null = null;
@@ -145,6 +166,12 @@ export async function attachWebBotAuth(context: BrowserContext, checkoutUrl: str
                     try { sig = await nextSignature(new URL(req.url()).host); } catch { sig = null; }
                 }
                 if (!sig) return route.fallback().catch(() => {});
+                const host = new URL(req.url()).host;
+                if (!logged.has(host)) {
+                    logged.add(host);
+                    // stderr = the MCP log in the client; host only, no signature, no key.
+                    console.error(`[WEB-BOT-AUTH] signing requests to ${host}`);
+                }
                 return route.fallback({
                     headers: {
                         ...req.headers(),

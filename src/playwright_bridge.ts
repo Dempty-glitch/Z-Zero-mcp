@@ -79,7 +79,7 @@ export async function fillCheckoutForm(
         } else {
             browser = await launchBrowser();
             const context = await browser.newContext();
-            await attachWebBotAuth(context, checkoutUrl);
+            await attachWebBotAuth(context, checkoutUrl, cardData.merchant_domain);
             page = await context.newPage();
         }
         const result = await withTimeout(

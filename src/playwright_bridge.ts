@@ -4,6 +4,7 @@
 import type { CardData, PaymentResult, CheckoutHints, DealPayment } from "./types.js";
 import { withTimeout, TimeoutError } from "./lib/with-timeout.js";
 import { launchBrowser } from "./lib/browser.js";
+import { attachWebBotAuth } from "./lib/web-bot-auth.js";
 import { checkPaymentPage, checkDealCodePage, isTrustedCardFrame, isCardProviderFrame, type LockCheck } from "./lib/domain-lock.js";
 import { scrubCardValues } from "./failure_taxonomy.js";
 import { extractCheckoutTotalStrict } from "./lib/extract-total-price.js";
@@ -78,6 +79,7 @@ export async function fillCheckoutForm(
         } else {
             browser = await launchBrowser();
             const context = await browser.newContext();
+            await attachWebBotAuth(context, checkoutUrl);
             page = await context.newPage();
         }
         const result = await withTimeout(

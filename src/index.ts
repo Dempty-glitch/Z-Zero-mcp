@@ -40,6 +40,7 @@ import { ucpDiscover, UcpMcpClient, ucpCreateCheckout, type UcpAddress } from ".
 import type { CheckoutHints, DealPayment } from "./types.js";
 import { extractTotalPrice, extractCheckoutTotalStrict, pageMentionsOtherCurrency } from "./lib/extract-total-price.js";
 import { launchBrowser, warmUpBrowser } from "./lib/browser.js";
+import { attachWebBotAuth } from "./lib/web-bot-auth.js";
 import { setPassportKey, getPassportKey, persistPassportKey, ensureKeyReady, keyStatus } from "./lib/key-store.js"; // Hot-Swap + rotate-on-connect (set_api_key AND config key)
 import { assertSafeCheckoutUrl } from "./lib/url-guard.js";
 import { resolveApiBaseUrl } from "./lib/api-base.js";
@@ -1706,6 +1707,7 @@ server.registerTool(
         // ── Single Browser Instance for efficiency ──────────────────
         const browser = await launchBrowser();
         const context = await browser.newContext();
+        await attachWebBotAuth(context, checkout_url);
         const page = await context.newPage();
         // The token minted inside this call. Nobody else holds it, so any way out
         // of this call that is not a confirmed payment must release it (audit T13 F4, M.8).

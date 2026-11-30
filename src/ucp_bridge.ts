@@ -191,7 +191,7 @@ export function pinnedRequest(url: string, init: SafeInit, addrs: ResolvedAddr[]
 
 const DEFAULT_USER_AGENT = "z-zero-mcp-ucp-bridge";
 
-async function safeFetch(url: string, init: SafeInit = {}, what = "url"): Promise<SafeResponse> {
+export async function safeFetch(url: string, init: SafeInit = {}, what = "url", opts: PinnedRequestOpts = {}): Promise<SafeResponse> {
     let current = url;
     let headers: Record<string, string> = { ...(init.headers ?? {}) };
     // Always identify as a declared agent. Shopify answers 403 to UA-less requests,
@@ -200,7 +200,7 @@ async function safeFetch(url: string, init: SafeInit = {}, what = "url"): Promis
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
         assertSafeUcpUrl(current, what);
         const addrs = await resolvePublic(current, what);
-        const res = await pinnedRequest(current, { ...init, headers }, addrs);
+        const res = await pinnedRequest(current, { ...init, headers }, addrs, opts);
         if (res.status >= 300 && res.status < 400) {
             const loc = res.headers.get("location");
             if (!loc) return res;

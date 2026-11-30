@@ -43,6 +43,7 @@ import { launchBrowser, warmUpBrowser } from "./lib/browser.js";
 import { attachWebBotAuth } from "./lib/web-bot-auth.js";
 import { setPassportKey, getPassportKey, persistPassportKey, ensureKeyReady, keyStatus } from "./lib/key-store.js"; // Hot-Swap + rotate-on-connect (set_api_key AND config key)
 import { assertSafeCheckoutUrl } from "./lib/url-guard.js";
+import { robotsVerdict, ROBOTS_TOKEN, type RobotsVerdict } from "./lib/robots.js";
 import { resolveApiBaseUrl } from "./lib/api-base.js";
 import { checkCheckoutUrl } from "./lib/domain-lock.js";
 import { withTimeout } from "./lib/with-timeout.js";
@@ -191,6 +192,24 @@ function authRequiredResult(detail?: string) {
 // ============================================================
 // TOOL 1: List available cards (safe - no sensitive data)
 // ============================================================
+/** The answer when a store's robots.txt names this agent and disallows the page (lib/robots.ts). */
+function blockedByStoreResult(robots: RobotsVerdict) {
+    return {
+        content: [{
+            type: "text" as const,
+            text: JSON.stringify({
+                success: false,
+                status: "blocked_by_store",
+                nothing_charged: true,
+                message: `The store's robots.txt (${robots.robots_url}) does not allow ${ROBOTS_TOKEN} on this page (${robots.matched}). Nothing was typed or charged.`,
+                token_status: "ACTIVE",
+                next: "Tell your owner the store does not accept this agent here, hand them the checkout link to finish themselves, and call cancel_payment_token to release the funds.",
+            }, null, 2),
+        }],
+        isError: true,
+    };
+}
+
 server.registerTool(
     "list_cards",
     {
@@ -836,7 +855,7 @@ server.registerTool(
     "execute_payment",
     {
         title: "Execute Payment (charges the card)",
-        description: "Execute a payment with a one-time token. TWO CALLS: call it first WITHOUT `recheck` — nothing is charged and it hands you what the owner actually asked for, locked when the card was issued; look at the page again, then call it a second time with `recheck` to pay or to pause. Then Z-Zero opens a headless browser, injects the card (you NEVER see the PAN), clicks Pay, and watches for a REAL confirmation before reporting success. Returns a `status`: `confirmed` (order placed → token burned, receipt_id may hold a real order #), `declined` (merchant rejected → token kept for refund), `unconfirmed` (submitted but no confirmation seen → do NOT retry blindly, verify first), `not_submitted` (no Pay button → supply a submit_selector hint), or `no_fields`, or `blocked` (the page is not, or stopped being, the store this card is locked to — nothing more was typed). ALWAYS pass actual_amount so overcharges are blocked and underspend refunded. DEAL ORDERS (a card from request_payment_token with `deal`): Z-ZERO enters the single-use discount code itself, in this same browser, and checks that the total came down to the card amount BEFORE typing the card; you never see the code. Extra statuses: `deal_not_applied` (no discount field, code refused, or the total is above the card amount — the card was NOT typed) and `deal_code_unavailable` (the code could not be fetched — nothing was typed). For a deal order pass actual_amount = the total the page shows before the discount.",
+        description: "Execute a payment with a one-time token. TWO CALLS: call it first WITHOUT `recheck` — nothing is charged and it hands you what the owner actually asked for, locked when the card was issued; look at the page again, then call it a second time with `recheck` to pay or to pause. Then Z-Zero opens a headless browser, injects the card (you NEVER see the PAN), clicks Pay, and watches for a REAL confirmation before reporting success. Returns a `status`: `confirmed` (order placed → token burned, receipt_id may hold a real order #), `declined` (merchant rejected → token kept for refund), `unconfirmed` (submitted but no confirmation seen → do NOT retry blindly, verify first), `not_submitted` (no Pay button → supply a submit_selector hint), or `no_fields`, or `blocked` (the page is not, or stopped being, the store this card is locked to — nothing more was typed). `blocked_by_store` means the store's robots.txt names Z-ZERO-Agent and disallows this page: nothing was typed — give your owner the checkout link and cancel the token. ALWAYS pass actual_amount so overcharges are blocked and underspend refunded. DEAL ORDERS (a card from request_payment_token with `deal`): Z-ZERO enters the single-use discount code itself, in this same browser, and checks that the total came down to the card amount BEFORE typing the card; you never see the code. Extra statuses: `deal_not_applied` (no discount field, code refused, or the total is above the card amount — the card was NOT typed) and `deal_code_unavailable` (the code could not be fetched — nothing was typed). For a deal order pass actual_amount = the total the page shows before the discount.",
         inputSchema: {
             token: z
                 .string()
@@ -947,6 +966,14 @@ server.registerTool(
                 };
             }
 
+            // The store's word comes first: if its robots.txt names this agent and disallows
+            // this page (its own origin or the store the card is locked to), say so now,
+            // before the agent spends a second call on it.
+            {
+                const robots = await robotsVerdict(checkout_url, purpose?.merchant_domain ?? purpose?.merchant ?? null);
+                if (!robots.allowed) return blockedByStoreResult(robots);
+            }
+
             const criteria = purpose?.criteria ?? null;
             return {
                 content: [{
@@ -1014,6 +1041,14 @@ server.registerTool(
             };
         }
 
+        // Step 0b: the store's robots.txt rules addressed to this agent (lib/robots.ts).
+        // A group naming ${ROBOTS_TOKEN} that disallows this page stops the purchase here,
+        // before the browser opens; the generic "User-agent: *" crawler rules do not.
+        {
+            const robots = await robotsVerdict(checkout_url);
+            if (!robots.allowed) return blockedByStoreResult(robots);
+        }
+
         // Step 1: Resolve token → card data (RAM only)
         const cardData = await resolveTokenRemote(token);
         // BIN + last4 for events/receipts, read NOW: the bridge wipes cardData.number
@@ -1038,6 +1073,18 @@ server.registerTool(
                 }],
                 isError: true,
             };
+        }
+
+        // The store the card is locked to may sit on another host than the checkout page
+        // (a Shopify checkout host's robots.txt is not the shop's to edit): its robots.txt
+        // counts too. Cached from the first call; the card is wiped if we stop here.
+        {
+            const robots = await robotsVerdict(checkout_url, cardData.merchant_domain ?? null);
+            if (!robots.allowed) {
+                cardData.number = "0000000000000000"; cardData.cvv = "000";
+                cardData.exp_month = "00"; cardData.exp_year = "0000"; cardData.name = "";
+                return blockedByStoreResult(robots);
+            }
         }
 
         // 🔒 PRE-FLIGHT AMOUNT GUARD (Prompt Injection Defense)
@@ -1702,6 +1749,14 @@ server.registerTool(
             assertSafeCheckoutUrl(checkout_url);
         } catch (e) {
             return reply({ status: "BLOCKED", message: `🚨 Refused to open checkout_url: ${e instanceof Error ? e.message : String(e)}` }, true);
+        }
+
+        // ── Store robots.txt rules for this agent (lib/robots.ts) — before any card exists ──
+        {
+            const robots = await robotsVerdict(checkout_url);
+            if (!robots.allowed) {
+                return reply({ status: "BLOCKED_BY_STORE", message: `The store's robots.txt (${robots.robots_url}) does not allow ${ROBOTS_TOKEN} on this page (${robots.matched}). No card was issued; hand your owner the link to pay themselves.` }, true);
+            }
         }
 
         // ── Single Browser Instance for efficiency ──────────────────
